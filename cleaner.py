@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """
-DIAG2PRO - Nettoyeur de base ECU
-Déplace (jamais ne supprime) les fichiers à problème / à vérifier d'une base
-Original / Stage 1 / 2 / 3 vers un dossier de quarantaine, avec aperçu et journal.
+DIAG2PRO - Nettoyeur de base ECU (v2)
+Déplace (jamais ne supprime) les fichiers à problème / doublons / noms non reconnus
+vers une quarantaine, avec aperçu et journal. Laisse les "original seul" en place.
+Bouton Restaurer pour remettre la quarantaine dans la base.
 100% local. Rien n'est envoyé sur Internet.
 """
 import os, hashlib, shutil, csv, threading, queue, collections, datetime
@@ -29,7 +30,7 @@ def group_key(name):
         parts = parts[:-1]
     return "_".join(parts)
 
-def sha(path, limit=None):
+def sha(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
         while True:
@@ -39,13 +40,12 @@ def sha(path, limit=None):
     return h.hexdigest()
 
 def diff_ratio(a, b):
-    """Ratio approximatif d'octets différents (échantillonné)."""
     sa, sb = os.path.getsize(a), os.path.getsize(b)
     if sa != sb: return 1.0
     step = max(1, sa // 20000)
-    diff = tot = 0
     with open(a, "rb") as fa, open(b, "rb") as fb:
         da, db = fa.read(), fb.read()
+    diff = tot = 0
     for i in range(0, sa, step):
         tot += 1
         if da[i] != db[i]: diff += 1
@@ -62,22 +62,30 @@ def useful_ratio(path):
         if d[i] not in (0, 0xFF): n += 1
     return n / c if c else 0.0
 
+def unique_dest(dest):
+    d, k = dest, 2
+    while os.path.exists(d):
+        r, e = os.path.splitext(dest)
+        d = "%s__%d%s" % (r, k, e); k += 1
+    return d
+
 
 class Cleaner:
     def __init__(self, root):
         self.root = root
         self.base = None
-        self.plan = []          # (abspath, relpath, reason_folder, detail)
+        self.plan = []
+        self.kept_original_seul = 0
         self.q = queue.Queue()
-        root.title("DIAG2PRO — Nettoyeur de base ECU")
-        root.geometry("820x600")
+        root.title("DIAG2PRO — Nettoyeur de base ECU (v2)")
+        root.geometry("860x640")
         root.configure(bg="#0f1016")
 
         top = tk.Frame(root, bg="#0f1016"); top.pack(fill="x", padx=16, pady=12)
-        tk.Label(top, text="DIAG2PRO — Nettoyeur de base", fg="#ffffff", bg="#0f1016",
+        tk.Label(top, text="DIAG2PRO — Nettoyeur de base", fg="#fff", bg="#0f1016",
                  font=("Segoe UI", 15, "bold")).pack(side="left")
-        tk.Label(root, text="Déplace (ne supprime jamais) les fichiers à problème / à vérifier vers une quarantaine. 100% local.",
-                 fg="#9aa0b2", bg="#0f1016", font=("Segoe UI", 9)).pack(anchor="w", padx=16)
+        tk.Label(root, text="Déplace (jamais ne supprime) les problèmes / doublons / noms non reconnus. Les « original seul » restent en place. 100% local.",
+                 fg="#9aa0b2", bg="#0f1016", font=("Segoe UI", 9), wraplength=820, justify="left").pack(anchor="w", padx=16)
 
         bar = tk.Frame(root, bg="#0f1016"); bar.pack(fill="x", padx=16, pady=10)
         self.b_choose = tk.Button(bar, text="1. Choisir le dossier de la base", command=self.choose,
@@ -85,9 +93,13 @@ class Cleaner:
                                   padx=14, pady=8, cursor="hand2")
         self.b_choose.pack(side="left")
         self.deep = tk.BooleanVar(value=True)
-        tk.Checkbutton(bar, text="Vérifier aussi le contenu (plus long, recommandé)", variable=self.deep,
+        tk.Checkbutton(bar, text="Vérifier aussi le contenu (recommandé)", variable=self.deep,
                        bg="#0f1016", fg="#c7ccda", selectcolor="#1b1e29", activebackground="#0f1016",
                        activeforeground="#fff", font=("Segoe UI", 9)).pack(side="left", padx=12)
+        self.b_restore = tk.Button(bar, text="♻ Restaurer la quarantaine", command=self.open_restore,
+                                   bg="#2b2f3a", fg="#c7ccda", relief="flat", font=("Segoe UI", 10, "bold"),
+                                   padx=12, pady=8, state="disabled", cursor="hand2")
+        self.b_restore.pack(side="right")
 
         self.b_move = tk.Button(root, text="2. Déplacer vers la quarantaine", command=self.confirm_move,
                                 bg="#2b2f3a", fg="#8b90a0", relief="flat", font=("Segoe UI", 10, "bold"),
@@ -110,11 +122,12 @@ class Cleaner:
             while True:
                 item = self.q.get_nowait()
                 if isinstance(item, tuple):
-                    kind = item[0]
-                    if kind == "status": self.status.config(text=item[1])
-                    elif kind == "pb": self.pb["value"] = item[1]; self.pb["maximum"] = item[2]
-                    elif kind == "done_scan": self.after_scan()
-                    elif kind == "done_move": self.after_move(item[1])
+                    k = item[0]
+                    if k == "status": self.status.config(text=item[1])
+                    elif k == "pb": self.pb["value"] = item[1]; self.pb["maximum"] = max(1, item[2])
+                    elif k == "done_scan": self.after_scan()
+                    elif k == "done_move": self.after_move(item[1])
+                    elif k == "done_restore": self.after_restore(item[1])
                 else:
                     self.log.insert("end", item + "\n"); self.log.see("end")
         except queue.Empty:
@@ -128,16 +141,17 @@ class Cleaner:
         self.b_choose.config(state="disabled")
         self.b_move.config(state="disabled", bg="#2b2f3a", fg="#8b90a0")
         self.log.delete("1.0", "end")
+        self.b_restore.config(state="normal" if os.path.isdir(os.path.join(d, QUAR)) else "disabled")
         threading.Thread(target=self.scan, daemon=True).start()
 
-    # ---------- SCAN + PLAN ----------
+    # ---------- SCAN ----------
     def scan(self):
         base = self.base
         self.say("Dossier : " + base)
         self.say("Lecture des fichiers…")
         allfiles = []
         for dirpath, dirs, files in os.walk(base):
-            if QUAR in dirpath.split(os.sep):   # ne jamais re-traiter la quarantaine
+            if QUAR in dirpath.split(os.sep):
                 continue
             dirs[:] = [d for d in dirs if d != QUAR]
             for fn in files:
@@ -150,14 +164,13 @@ class Cleaner:
         groups = collections.defaultdict(list)
         for full, fn, size in allfiles:
             brand = os.path.basename(os.path.dirname(full))
-            st = stage_of(fn)
-            key = brand + " ▸ " + group_key(fn)
-            groups[key].append({"full": full, "name": fn, "size": size, "stage": st,
-                                "rel": os.path.relpath(full, base)})
-
+            groups[brand + " ▸ " + group_key(fn)].append(
+                {"full": full, "name": fn, "size": size, "stage": stage_of(fn),
+                 "rel": os.path.relpath(full, base)})
         self.say("%d calculateurs (groupes). Construction du plan…" % len(groups))
-        plan = []
-        moved = set()
+
+        plan, moved = [], set()
+        kept_os = 0
         gl = list(groups.values())
         total = len(gl)
         deep = self.deep.get()
@@ -168,8 +181,7 @@ class Cleaner:
 
             def add(f, folder, detail):
                 if f["full"] in moved: return
-                moved.add(f["full"])
-                plan.append((f["full"], f["rel"], folder, detail))
+                moved.add(f["full"]); plan.append((f["full"], f["rel"], folder, detail))
 
             unknown = [f for f in files if f["stage"] is None]
             known = [f for f in files if f["stage"] in ("Original",) + REAL_STAGES]
@@ -179,25 +191,20 @@ class Cleaner:
             for f in unknown:
                 add(f, "NON_RECONNU", "Nom non reconnu")
 
-            # tailles incohérentes : on déplace les intrus (taille != taille majoritaire)
             if known:
                 sizes = collections.Counter(f["size"] for f in known)
-                ref_size = sizes.most_common(1)[0][0]
+                ref = sizes.most_common(1)[0][0]
                 for f in known:
-                    if f["size"] != ref_size:
-                        add(f, "PROBLEMES", "Taille %dKo ≠ groupe (%dKo)" % (f["size"]//1024, ref_size//1024))
-            else:
-                ref_size = None
+                    if f["size"] != ref:
+                        add(f, "PROBLEMES", "Taille %dKo != groupe (%dKo)" % (f["size"]//1024, ref//1024))
 
             stages = [f for f in stages if f["full"] not in moved]
             originals = [f for f in originals if f["full"] not in moved]
 
-            # stage sans original
             if stages and not originals:
                 for f in stages:
                     add(f, "PROBLEMES", "Stage sans fichier original")
 
-            # doublons : garder une copie par type de stage, déplacer les autres
             bystage = collections.defaultdict(list)
             for f in stages:
                 if f["full"] not in moved: bystage[f["stage"]].append(f)
@@ -206,7 +213,6 @@ class Cleaner:
                     for f in lst[1:]:
                         add(f, "DOUBLONS", "Doublon de %s (copie en trop)" % stg)
 
-            # contrôle du contenu
             if deep and originals:
                 orig = originals[0]
                 try:
@@ -215,35 +221,32 @@ class Cleaner:
                     else:
                         oh = sha(orig["full"])
                         for f in stages:
-                            if f["full"] in moved: continue
-                            if f["size"] != orig["size"]: continue
+                            if f["full"] in moved or f["size"] != orig["size"]: continue
                             if sha(f["full"]) == oh:
-                                add(f, "PROBLEMES", "%s identique à l'original (aucune modif)" % f["stage"])
+                                add(f, "PROBLEMES", "%s identique a l'original (aucune modif)" % f["stage"])
                             else:
                                 r = diff_ratio(orig["full"], f["full"])
                                 if r > 0.40:
-                                    add(f, "PROBLEMES", "%s diffère de %d%% (probablement pas le même fichier)"
+                                    add(f, "PROBLEMES", "%s differe de %d%% (probablement pas le meme fichier)"
                                         % (f["stage"], round(r*100)))
                 except OSError:
                     pass
 
-            # original seul (aucun stage du tout dans le groupe)
-            remaining_stages = [f for f in files if f["stage"] in REAL_STAGES and f["full"] not in moved]
+            # ORIGINAL SEUL : on NE DEPLACE PLUS (laissés en place), on compte juste
             if originals and not any(f["stage"] in REAL_STAGES for f in files):
-                for f in originals:
-                    if f["full"] not in moved:
-                        add(f, "ORIGINAL_SEUL", "Original seul (aucun stage)")
+                kept_os += len(originals)
 
         self.plan = plan
+        self.kept_original_seul = kept_os
         self.q.put(("pb", total, total))
         cats = collections.Counter(p[2] for p in plan)
         self.say("")
-        self.say("===== APERÇU (rien n'a été déplacé) =====")
-        self.say("Fichiers à déplacer : %d" % len(plan))
-        for c in ("PROBLEMES", "DOUBLONS", "ORIGINAL_SEUL", "NON_RECONNU"):
-            self.say("   %-14s : %d" % (c, cats.get(c, 0)))
+        self.say("===== APERCU (rien n'a ete deplace) =====")
+        self.say("Fichiers a deplacer : %d" % len(plan))
+        for c in ("PROBLEMES", "DOUBLONS", "NON_RECONNU"):
+            self.say("   %-12s : %d" % (c, cats.get(c, 0)))
+        self.say("   %-12s : %d (laisses en place, non deplaces)" % ("ORIGINAL_SEUL", kept_os))
         self.say("")
-        self.say("Exemples :")
         for p in plan[:15]:
             self.say("   [%s] %s  —  %s" % (p[2], os.path.basename(p[0]), p[3]))
         if len(plan) > 15:
@@ -254,10 +257,11 @@ class Cleaner:
         n = len(self.plan)
         if n:
             self.b_move.config(state="normal", bg="#e23b3b", fg="white",
-                               text="2. Déplacer %d fichiers vers la quarantaine" % n)
-            self.status.config(text="Aperçu prêt. Vérifie ci-dessus, puis clique pour déplacer. Rien n'est supprimé.")
+                               text="2. Deplacer %d fichiers vers la quarantaine" % n)
+            self.status.config(text="Apercu pret. Les « original seul » (%d) restent en place. Rien n'est supprime."
+                               % self.kept_original_seul)
         else:
-            self.status.config(text="Aucun fichier à déplacer — ta base est propre ✓")
+            self.status.config(text="Aucun fichier a deplacer — base propre (hors original seul, laisses en place).")
         self.b_choose.config(state="normal")
 
     # ---------- MOVE ----------
@@ -265,69 +269,123 @@ class Cleaner:
         n = len(self.plan)
         if not n: return
         if not messagebox.askyesno("Confirmer",
-            "Déplacer %d fichiers vers :\n%s\n\nRien n'est supprimé — les fichiers sont seulement déplacés "
-            "(réversible). Un journal sera créé. Continuer ?" % (n, os.path.join(self.base, QUAR))):
+            "Deplacer %d fichiers vers :\n%s\n\nRien n'est supprime (reversible). Un journal sera cree. Continuer ?"
+            % (n, os.path.join(self.base, QUAR))):
             return
         self.b_move.config(state="disabled", bg="#2b2f3a", fg="#8b90a0")
         self.b_choose.config(state="disabled")
         threading.Thread(target=self.do_move, daemon=True).start()
 
     def do_move(self):
-        base = self.base
-        qroot = os.path.join(base, QUAR)
-        log_rows = []
-        ok = err = 0
+        base, qroot = self.base, os.path.join(self.base, QUAR)
+        rows, ok, err = [], 0, 0
         total = len(self.plan)
         for i, (full, rel, folder, detail) in enumerate(self.plan):
             if i % 25 == 0:
-                self.q.put(("pb", i, total))
-                self.q.put(("status", "Déplacement : %d / %d…" % (i, total)))
-            dest = os.path.join(qroot, folder, rel)
+                self.q.put(("pb", i, total)); self.q.put(("status", "Deplacement : %d / %d…" % (i, total)))
+            dest = unique_dest(os.path.join(qroot, folder, rel))
             try:
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
-                d = dest
-                k = 2
-                while os.path.exists(d):
-                    root_, ext_ = os.path.splitext(dest)
-                    d = "%s__%d%s" % (root_, k, ext_); k += 1
-                shutil.move(full, d)
-                log_rows.append([folder, rel, os.path.relpath(d, base), str(os.path.getsize(d) if os.path.exists(d) else ""), detail])
-                ok += 1
+                shutil.move(full, dest)
+                rows.append([folder, rel, os.path.relpath(dest, base), detail]); ok += 1
             except Exception as e:
-                log_rows.append([folder, rel, "ERREUR", "", detail + " | " + str(e)])
-                err += 1
+                rows.append([folder, rel, "ERREUR", detail + " | " + str(e)]); err += 1
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         logpath = os.path.join(qroot, "journal_nettoyage_%s.csv" % stamp)
         try:
             os.makedirs(qroot, exist_ok=True)
             with open(logpath, "w", encoding="utf-8-sig", newline="") as f:
                 w = csv.writer(f, delimiter=";")
-                w.writerow(["motif", "fichier_origine", "destination", "taille_octets", "detail"])
-                w.writerows(log_rows)
+                w.writerow(["motif", "fichier_origine", "destination", "detail"]); w.writerows(rows)
         except Exception:
-            logpath = "(journal non écrit)"
-        self.q.put(("pb", total, total))
-        self.q.put(("done_move", (ok, err, logpath)))
+            logpath = "(journal non ecrit)"
+        self.q.put(("pb", total, total)); self.q.put(("done_move", (ok, err, logpath)))
 
     def after_move(self, res):
         ok, err, logpath = res
-        self.say("")
-        self.say("===== TERMINÉ =====")
-        self.say("Déplacés : %d   |   Erreurs : %d" % (ok, err))
-        self.say("Quarantaine : " + os.path.join(self.base, QUAR))
-        self.say("Journal : " + logpath)
-        self.status.config(text="Terminé. Ta base est nettoyée ; les fichiers déplacés sont dans %s (réversible)." % QUAR)
+        self.say(""); self.say("===== TERMINE ====="); self.say("Deplaces : %d | Erreurs : %d" % (ok, err))
+        self.say("Quarantaine : " + os.path.join(self.base, QUAR)); self.say("Journal : " + logpath)
+        self.status.config(text="Termine. Base nettoyee ; fichiers deplaces dans %s (reversible)." % QUAR)
         self.b_choose.config(state="normal")
-        messagebox.showinfo("Terminé",
-            "Nettoyage terminé.\n\nDéplacés : %d\nErreurs : %d\n\nLes fichiers sont dans le dossier %s "
-            "(rien n'est supprimé). Le journal liste tout." % (ok, err, QUAR))
+        self.b_restore.config(state="normal")
+        messagebox.showinfo("Termine", "Nettoyage termine.\n\nDeplaces : %d\nErreurs : %d\n\nTout est dans %s (rien supprime)."
+                            % (ok, err, QUAR))
+
+    # ---------- RESTORE ----------
+    def open_restore(self):
+        qroot = os.path.join(self.base, QUAR)
+        if not os.path.isdir(qroot):
+            messagebox.showinfo("Restaurer", "Aucune quarantaine trouvee dans ce dossier."); return
+        cats = []
+        for d in sorted(os.listdir(qroot)):
+            p = os.path.join(qroot, d)
+            if os.path.isdir(p):
+                cnt = sum(len(fs) for _, _, fs in os.walk(p))
+                if cnt: cats.append((d, cnt))
+        if not cats:
+            messagebox.showinfo("Restaurer", "La quarantaine est vide."); return
+        win = tk.Toplevel(self.root); win.title("Restaurer depuis la quarantaine"); win.configure(bg="#0f1016")
+        tk.Label(win, text="Choisis ce que tu veux remettre dans la base :", fg="#fff", bg="#0f1016",
+                 font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=16, pady=12)
+        vars_ = {}
+        for name, cnt in cats:
+            v = tk.BooleanVar(value=(name == "ORIGINAL_SEUL"))
+            vars_[name] = v
+            tk.Checkbutton(win, text="%s  (%d fichiers)" % (name, cnt), variable=v, bg="#0f1016",
+                           fg="#d7dbe6", selectcolor="#1b1e29", activebackground="#0f1016",
+                           font=("Segoe UI", 10)).pack(anchor="w", padx=20)
+        def go():
+            chosen = [n for n, v in vars_.items() if v.get()]
+            if not chosen:
+                messagebox.showinfo("Restaurer", "Rien de selectionne."); return
+            if not messagebox.askyesno("Confirmer", "Remettre dans la base :\n- " + "\n- ".join(chosen) + " ?"):
+                return
+            win.destroy()
+            self.b_choose.config(state="disabled")
+            threading.Thread(target=lambda: self.do_restore(chosen), daemon=True).start()
+        tk.Button(win, text="Restaurer la selection", command=go, bg="#22c55e", fg="white", relief="flat",
+                  font=("Segoe UI", 10, "bold"), padx=14, pady=8, cursor="hand2").pack(pady=14, padx=16, anchor="e")
+
+    def do_restore(self, cats):
+        base, qroot = self.base, os.path.join(self.base, QUAR)
+        ok = err = 0
+        items = []
+        for cat in cats:
+            catroot = os.path.join(qroot, cat)
+            for dirpath, _, files in os.walk(catroot):
+                for fn in files:
+                    src = os.path.join(dirpath, fn)
+                    items.append((src, os.path.relpath(src, catroot)))
+        total = len(items)
+        self.say(""); self.say("===== RESTAURATION ====="); self.say("%d fichiers a remettre…" % total)
+        for i, (src, rel) in enumerate(items):
+            if i % 25 == 0:
+                self.q.put(("pb", i, total)); self.q.put(("status", "Restauration : %d / %d…" % (i, total)))
+            dest = unique_dest(os.path.join(base, rel))
+            try:
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                shutil.move(src, dest); ok += 1
+            except Exception as e:
+                self.say("   ERREUR %s : %s" % (rel, e)); err += 1
+        # nettoie les dossiers vides de la quarantaine
+        for cat in cats:
+            for dp, dirs, files in os.walk(os.path.join(qroot, cat), topdown=False):
+                try:
+                    if not os.listdir(dp): os.rmdir(dp)
+                except OSError: pass
+        self.q.put(("pb", total, total)); self.q.put(("done_restore", (ok, err)))
+
+    def after_restore(self, res):
+        ok, err = res
+        self.say("Restaures : %d | Erreurs : %d" % (ok, err))
+        self.status.config(text="Restauration terminee : %d fichiers remis dans la base." % ok)
+        self.b_choose.config(state="normal")
+        messagebox.showinfo("Restaurer", "Restauration terminee.\nRemis dans la base : %d\nErreurs : %d" % (ok, err))
 
 
 if __name__ == "__main__":
     root = tk.Tk()
-    try:
-        root.tk.call("tk", "scaling", 1.2)
-    except Exception:
-        pass
+    try: root.tk.call("tk", "scaling", 1.2)
+    except Exception: pass
     Cleaner(root)
     root.mainloop()
