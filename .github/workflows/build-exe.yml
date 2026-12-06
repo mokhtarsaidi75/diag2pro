@@ -25,8 +25,8 @@ jobs:
       - name: Build Nettoyeur
         run: pyinstaller --onefile --windowed --name "DIAG2PRO-Nettoyeur" cleaner.py
 
-      - name: Build ECU Performance
-        run: pyinstaller --onefile --windowed --name "ECU-Performance" --collect-all webview ecu_performance.py
+      - name: Build HEXANIVO
+        run: pyinstaller --onefile --windowed --name "HEXANIVO" --collect-all webview ecu_performance.py
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
