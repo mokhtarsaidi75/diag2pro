@@ -32,7 +32,7 @@ def group_key(name):
 
 def sha(path):
     h = hashlib.sha256()
-    with open(path, "rb") as f:
+    with open(long_path(path), "rb") as f:
         while True:
             b = f.read(1 << 20)
             if not b: break
@@ -40,10 +40,10 @@ def sha(path):
     return h.hexdigest()
 
 def diff_ratio(a, b):
-    sa, sb = os.path.getsize(a), os.path.getsize(b)
+    sa, sb = os.path.getsize(long_path(a)), os.path.getsize(long_path(b))
     if sa != sb: return 1.0
     step = max(1, sa // 20000)
-    with open(a, "rb") as fa, open(b, "rb") as fb:
+    with open(long_path(a), "rb") as fa, open(long_path(b), "rb") as fb:
         da, db = fa.read(), fb.read()
     diff = tot = 0
     for i in range(0, sa, step):
@@ -52,7 +52,7 @@ def diff_ratio(a, b):
     return diff / tot if tot else 0.0
 
 def useful_ratio(path):
-    with open(path, "rb") as f:
+    with open(long_path(path), "rb") as f:
         d = f.read()
     if not d: return 0.0
     step = max(1, len(d) // 20000)
@@ -62,9 +62,17 @@ def useful_ratio(path):
         if d[i] not in (0, 0xFF): n += 1
     return n / c if c else 0.0
 
+def long_path(p):
+    # Contourne la limite Windows de 260 caractères (MAX_PATH)
+    if os.name == "nt":
+        p = os.path.abspath(p)
+        if not p.startswith("\\\\?\\"):
+            p = ("\\\\?\\UNC\\" + p[2:]) if p.startswith("\\\\") else ("\\\\?\\" + p)
+    return p
+
 def unique_dest(dest):
     d, k = dest, 2
-    while os.path.exists(d):
+    while os.path.exists(long_path(d)):
         r, e = os.path.splitext(dest)
         d = "%s__%d%s" % (r, k, e); k += 1
     return d
@@ -285,16 +293,17 @@ class Cleaner:
                 self.q.put(("pb", i, total)); self.q.put(("status", "Deplacement : %d / %d…" % (i, total)))
             dest = unique_dest(os.path.join(qroot, folder, rel))
             try:
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                shutil.move(full, dest)
+                os.makedirs(long_path(os.path.dirname(dest)), exist_ok=True)
+                shutil.move(long_path(full), long_path(dest))
                 rows.append([folder, rel, os.path.relpath(dest, base), detail]); ok += 1
             except Exception as e:
+                if err == 0: self.say("   ERREUR (exemple) : %s" % str(e))
                 rows.append([folder, rel, "ERREUR", detail + " | " + str(e)]); err += 1
         stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         logpath = os.path.join(qroot, "journal_nettoyage_%s.csv" % stamp)
         try:
-            os.makedirs(qroot, exist_ok=True)
-            with open(logpath, "w", encoding="utf-8-sig", newline="") as f:
+            os.makedirs(long_path(qroot), exist_ok=True)
+            with open(long_path(logpath), "w", encoding="utf-8-sig", newline="") as f:
                 w = csv.writer(f, delimiter=";")
                 w.writerow(["motif", "fichier_origine", "destination", "detail"]); w.writerows(rows)
         except Exception:
@@ -363,8 +372,8 @@ class Cleaner:
                 self.q.put(("pb", i, total)); self.q.put(("status", "Restauration : %d / %d…" % (i, total)))
             dest = unique_dest(os.path.join(base, rel))
             try:
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                shutil.move(src, dest); ok += 1
+                os.makedirs(long_path(os.path.dirname(dest)), exist_ok=True)
+                shutil.move(long_path(src), long_path(dest)); ok += 1
             except Exception as e:
                 self.say("   ERREUR %s : %s" % (rel, e)); err += 1
         # nettoie les dossiers vides de la quarantaine
