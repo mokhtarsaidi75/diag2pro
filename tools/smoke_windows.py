@@ -54,7 +54,7 @@ check("lecture complète d'un chemin long", ep.read_full(po) == bytes(o))
 api = ep.Api()
 t0 = time.time(); st = api.state()
 check("base trouvée sans fenêtre", (api.base or "").endswith("DIAG2PRO PACK STAGE1.2.3"), api.base)
-check("marques", st.get("brands") == ["Audi", "BMW", "VW"], st)
+check("une seule marque : BMW (Audi et VW de la base ignorés)", st.get("brands") == ["BMW"], st)
 api.index_all()
 while not api.index_status().get("all_done") and time.time() - t0 < 120:
     time.sleep(0.2)
@@ -81,18 +81,15 @@ m = api.identify()
 check("fichier déjà Stage 1 bloqué", m.get("status") == "stage" and m.get("stages") == [], m)
 check("génération refusée sur fichier déjà modifié", "SÉCURITÉ" in (api.generate("BMW", "Bosch EDC17C06", "Stage1").get("error") or ""))
 
-print("\n%s" % ("TOUS LES CONTROLES WINDOWS SONT OK" if not FAIL else "ECHECS : %s" % FAIL))
-sys.exit(1 if FAIL else 0)
 
-# --- filtre de la fenêtre « Ouvrir » accepté par la vraie bibliothèque pywebview (cause possible d'un import sans réaction)
 try:
     from webview.util import parse_file_type
-    import importlib.util as _iu
-    _s = _iu.spec_from_file_location("hx_ft", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ecu_performance.py"))
-    _src = open(_s.origin, encoding="utf-8").read()
-    _ft = eval(_src.split("FILE_TYPES = ", 1)[1].split("\n", 1)[0])
-    for _f in _ft:
+    for _f in ep.FILE_TYPES:
         parse_file_type(_f)
-    print("OK   filtre de fichiers accepté par pywebview :", _ft)
+    check("filtre de la fenêtre Ouvrir accepté par pywebview", True, ep.FILE_TYPES)
 except ImportError:
     print("--   parse_file_type absent de cette version de pywebview (repli sans filtre prévu)")
+except Exception as e:
+    check("filtre de la fenêtre Ouvrir accepté par pywebview", False, e)
+print("\n%s" % ("TOUS LES CONTROLES WINDOWS SONT OK" if not FAIL else "ECHECS : %s" % FAIL))
+sys.exit(1 if FAIL else 0)
