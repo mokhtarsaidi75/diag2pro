@@ -408,6 +408,256 @@ COMPARED = {
 # Filtres de la fenêtre « Ouvrir » (format exigé par pywebview : « Nom (*.ext;*.ext) »)
 FILE_TYPES = ("Fichiers ECU (*.bin;*.ori)", "Tous les fichiers (*.*)")
 
+# ---------------- transfert de Stage vers un logiciel absent de la base ----------------
+# Principe : pour chaque zone modifiée par un Stage de la base (Original -> Stage), on retrouve
+# la même zone dans le fichier du client grâce à des repères (petites séquences uniques présentes
+# dans les deux fichiers), sans aucune adresse fixe : lecture OBD partielle ou complète, peu importe.
+# Si les valeurs d'origine sont identiques : on reprend les valeurs du Stage. Si elles sont proches :
+# on applique la même modification en proportion. Sinon : on ne touche pas.
+# Plusieurs fichiers de la base sont utilisés ; une valeur n'est écrite que si assez de fichiers
+# la modifient dans le même sens (valeur retenue : la médiane).
+import array as _tf_array
+import bisect as _tf_bisect
+
+TF_FAMILIES = ("Bosch EDC17C06",)      # familles validées pour le transfert (on ajoute au fur et à mesure)
+TF_K = 12                              # longueur d'un repère (octets)
+TF_SOURCES = 20                        # nombre de fichiers de la base utilisés
+TF_FRAC = 0.3                          # part minimale des fichiers qui doivent modifier une valeur
+TF_MIN_SCORE = 0.5                     # ressemblance minimale d'un fichier de la base avec celui du client
+TF_MIN_GOOD = 5                        # nombre minimal de fichiers ressemblants
+TF_MAX_TUNED = 0.15                    # au-delà : fichier du client jugé déjà modifié
+
+
+def tf_zones(o, s, gap=32):
+    z = []
+    n = min(len(o), len(s))
+    step = 4096
+    for a in range(0, n, step):
+        if o[a:a + step] == s[a:a + step]:
+            continue
+        for k in range(a, min(a + step, n)):
+            if o[k] != s[k]:
+                if z and k - z[-1][1] <= gap:
+                    z[-1][1] = k + 1
+                else:
+                    z.append([k, k + 1])
+    for x in z:
+        x[0] -= x[0] % 2
+        x[1] += x[1] % 2
+    return z
+
+
+def tf_kmers(d, lo, hi):
+    K = TF_K
+    seen, dup = {}, set()
+    for i in range(lo - lo % 2, hi - K, 2):
+        m = d[i:i + K]
+        if m.count(m[:2]) * 2 >= K or m.count(0) > K - 3 or m.count(255) > K - 3:
+            continue
+        if m in seen:
+            dup.add(m)
+        else:
+            seen[m] = i
+    for m in dup:
+        del seen[m]
+    return seen
+
+
+def _tf_W(x, signed):
+    a = _tf_array.array('h' if signed else 'H')
+    a.frombytes(x)
+    return a
+
+
+def _tf_adapt(o, s, t):
+    """o, s : zone d'origine / Stage du fichier de la base ; t : même zone chez le client."""
+    if o == t:
+        return s, "identique"
+    signed = any(v >= 0xF000 for v in _tf_W(o, False)) or any(v >= 0xF000 for v in _tf_W(s, False))
+    O, S, T = _tf_W(o, signed), _tf_W(s, signed), _tf_W(t, signed)
+    idx = [i for i in range(len(O)) if O[i] != S[i]]
+    if not idx:
+        return None, "rien"
+    dO = sum(abs(T[i] - O[i]) for i in idx)
+    dS = sum(abs(T[i] - S[i]) for i in idx)
+    if t == s or dS < dO * 0.5:
+        return None, "deja"                       # le client a déjà des valeurs de Stage ici
+    span = max(1, max(abs(v) for v in O))
+    dev = sorted(abs(T[i] - O[i]) / max(abs(O[i]), span * 0.1) for i in idx)
+    if dev[len(dev) // 2] > 0.25 or dev[-1] > 1.0:
+        return None, "different"
+    out = _tf_W(t, signed)
+    lo, hi = (-32768, 32767) if signed else (0, 65535)
+    for i in idx:
+        if abs(O[i]) >= span * 0.1 and O[i] != 0 and (O[i] > 0) == (T[i] > 0):
+            v = int(round(T[i] * S[i] / float(O[i])))
+        else:
+            v = T[i] + (S[i] - O[i])
+        out[i] = max(lo, min(hi, v))
+    return out.tobytes(), "proportion"
+
+
+def _tf_locate(A, As, a, b, R=0x1000, need=2):
+    K = TF_K
+    i = _tf_bisect.bisect_left(As, a)
+    L, Rr = [], []
+    j = i - 1
+    while j >= 0 and As[j] >= a - R and len(L) < need:
+        if As[j] + K <= a:
+            L.append(A[j][1] - A[j][0])
+        j -= 1
+    j = _tf_bisect.bisect_left(As, b)
+    while j < len(As) and As[j] <= b + R and len(Rr) < need:
+        Rr.append(A[j][1] - A[j][0])
+        j += 1
+    if L and Rr and L[0] == Rr[0] and (len(set(L)) == 1 or len(set(Rr)) == 1):
+        return a + L[0]
+    if len(L) >= need and len(set(L)) == 1 and not Rr:
+        return a + L[0]
+    if len(Rr) >= need and len(set(Rr)) == 1 and not L:
+        return a + Rr[0]
+    return None
+
+
+def _tf_cands(A, As, a, b, R=0x1000, n=3):
+    i = _tf_bisect.bisect_left(As, a)
+    c = []
+    for j in range(i - 1, max(-1, i - 1 - n), -1):
+        if As[j] >= a - R:
+            c.append(A[j][1] - A[j][0])
+    j = _tf_bisect.bisect_left(As, b)
+    for jj in range(j, min(len(As), j + n)):
+        if As[jj] <= b + R:
+            c.append(A[jj][1] - A[jj][0])
+    return list(dict.fromkeys(c))
+
+
+def tf_transfer(ob, sb, c, T):
+    """Applique le Stage (ob -> sb) au fichier c. Renvoie (résultat, journal)."""
+    Z = tf_zones(ob, sb)
+    if not Z:
+        return bytes(c), []
+    lo, hi = max(0, Z[0][0] - 0x2000), min(len(ob), Z[-1][1] + 0x2000)
+    S = tf_kmers(ob, lo, hi)
+    A = sorted((s, T[m]) for m, s in S.items() if m in T)
+    As = [s for s, _ in A]
+    r = bytearray(c)
+    log = []
+    for a, b in Z:
+        p = _tf_locate(A, As, a, b)
+        new, how = None, "non retrouvee"
+        if p is not None and 0 <= p and p + (b - a) <= len(c):
+            new, how = _tf_adapt(ob[a:b], sb[a:b], bytes(c[p:p + b - a]))
+        else:
+            ok = []
+            for d in _tf_cands(A, As, a, b):
+                q = a + d
+                if q < 0 or q + (b - a) > len(c):
+                    continue
+                nw, hw = _tf_adapt(ob[a:b], sb[a:b], bytes(c[q:q + b - a]))
+                if hw == "deja":
+                    ok.append((2, q, None, hw))
+                elif nw is not None:
+                    ok.append((0 if hw == "identique" else 1, q, nw, hw))
+            ok.sort(key=lambda x: x[0])
+            if ok and (len(ok) == 1 or ok[0][0] < ok[1][0]):
+                _, p, new, how = ok[0]
+            else:
+                p, how = None, ("ambigue" if ok else "non retrouvee")
+        if new is None:
+            log.append((a, b, p if how == "deja" else None, how))
+            continue
+        r[p:p + b - a] = new
+        log.append((a, b, p, how))
+    return bytes(r), log
+
+
+def tf_score(T, ob, sb):
+    """Part des zones du Stage de la base dont le voisinage existe tel quel chez le client."""
+    K = TF_K
+    Z = tf_zones(ob, sb)
+    hit = 0
+    for a, b in Z:
+        ks = [ob[i:i + K] for i in range(max(0, a - 48), a - K + 1, 2)] + \
+             [ob[i:i + K] for i in range(b, min(len(ob) - K, b + 48), 2)]
+        hit += any(k in T for k in ks)
+    return hit / float(max(1, len(Z)))
+
+
+def tf_generate(c, cands, progress=None):
+    """c : fichier du client ; cands : liste (nom, lecture) de la même famille, où lecture() renvoie
+    (original, stage) — les fichiers sont lus un par un pour ne pas tout garder en mémoire.
+    Renvoie (résultat ou None, rapport)."""
+    c = bytes(c)
+    T = tf_kmers(c, 0, len(c))
+    sc = []
+    for i, (name, load) in enumerate(cands):
+        if progress:
+            progress("tri", i + 1, len(cands))
+        try:
+            ob, sb = load()
+        except Exception:
+            continue
+        if ob == c:
+            continue
+        if sb == c:
+            return None, {"error": "SÉCURITÉ : ce fichier est déjà le Stage d'un fichier de la base (%s). "
+                                   "Opération bloquée (pas d'empilage)." % name}
+        sc.append((tf_score(T, ob, sb), name, load))
+    sc.sort(key=lambda x: -x[0])
+    good = [x for x in sc if x[0] >= TF_MIN_SCORE]
+    if len(good) < TF_MIN_GOOD:
+        return None, {"error": "Pas assez de fichiers proches de ce logiciel dans la base (%d trouvé(s), %d nécessaires) : "
+                               "transfert refusé par sécurité." % (len(good), TF_MIN_GOOD)}
+    used = good[:TF_SOURCES]
+    n = len(c) // 2
+    C = _tf_W(c[:2 * n], False)
+    prop = {}
+    found = tuned = total = 0
+    for k, (s, name, load) in enumerate(used):
+        if progress:
+            progress("transfert", k + 1, len(used))
+        ob, sb = load()
+        r, log = tf_transfer(ob, sb, c, T)
+        R = _tf_W(r[:2 * n], False)
+        for a, e, p, how in log:
+            total += 1
+            if how == "deja":
+                tuned += 1
+            if p is None or how == "deja":
+                continue
+            found += 1
+            for i in range(p // 2, (p + e - a) // 2):
+                if R[i] != C[i]:
+                    prop.setdefault(i, []).append(R[i])
+    if found + tuned and tuned / float(found + tuned) > TF_MAX_TUNED:
+        return None, {"error": "SÉCURITÉ : ce fichier semble déjà reprogrammé (%d %% des cartes retrouvées ont déjà "
+                               "des valeurs de Stage). Opération bloquée (pas d'empilage)."
+                               % round(100.0 * tuned / (found + tuned))}
+    out = _tf_array.array('H', C)
+    need = max(2, TF_FRAC * len(used))
+    words = 0
+    for i, v in prop.items():
+        if len(v) < need:
+            continue
+        hi = [x >= 0x8000 for x in v] + [C[i] >= 0x8000]
+        if any(hi) and not all(hi) and len(set(v)) > 1:
+            continue                                   # signe ambigu : on ne touche pas
+        up = any(x > C[i] for x in v)
+        dn = any(x < C[i] for x in v)
+        if up and dn:
+            continue                                   # les fichiers ne sont pas d'accord : on ne touche pas
+        v = sorted(v)
+        out[i] = v[(len(v) - 1) // 2]
+        words += 1
+    res = out.tobytes() + c[2 * n:]
+    if words < 50:
+        return None, {"error": "Trop peu de valeurs retrouvées avec certitude (%d) : transfert refusé par sécurité." % words}
+    return res, {"sources": len(used), "best": round(used[0][0] * 100), "words": words,
+                 "tuned_pct": round(100.0 * tuned / max(1, found + tuned), 1),
+                 "found": found, "total": total, "names": [x[1] for x in used[:5]]}
+
+
 def _exe_dir():
     if getattr(sys, "frozen", False):
         return os.path.dirname(sys.executable)
@@ -436,6 +686,8 @@ class Api:
         self.cur_match = None   # {"brand","gkey","label","status","stages",...}
         self.result = None
         self.result_stage = None
+        self.result_adapte = False
+        self.gen_prog = None    # avancement du transfert {"phase","n","t"}
         self._maxed = True
         self._load_cfg()
         self._load_cache()
@@ -764,7 +1016,7 @@ class Api:
         self.cur = {"path": path, "data": data, "name": os.path.basename(path), "size": len(data),
                     "sha": hashlib.sha1(data).hexdigest(), "ids": ids_in_bytes(data)}
         self.cur_match = None
-        self.result, self.result_stage = None, None
+        self.result, self.result_stage, self.result_adapte = None, None, False
         return {"name": self.cur["name"], "size": len(data),
                 "checksum": "%08X" % (zlib.crc32(data) & 0xFFFFFFFF),
                 "chunks": (len(data) + CHUNK - 1) // CHUNK}
@@ -785,6 +1037,45 @@ class Api:
              "ref": os.path.basename(g["Original"][0])}
         self.cur_match = m
         return m
+
+    # ---------- transfert vers un logiciel absent de la base ----------
+    def _client_family(self):
+        """Famille du fichier injecté, lue dans son contenu (jamais dans son nom)."""
+        if not self.cur:
+            return None
+        if "fam" not in self.cur:
+            d, ids = self.cur["data"], self.cur["ids"]
+            hw = [x for x in ids if re.fullmatch(r"02[68]1[0-9]{6}", x)]
+            sie = [x for x in ids if x.startswith("5WK9")]
+            try:
+                f, how = family("", len(d), content_tokens(d), hw, sie)
+            except Exception as e:
+                _log("famille du fichier client : %s" % e)
+                f = None
+            self.cur["fam"] = f
+        return self.cur["fam"]
+
+    def _tf_groups(self, brand, fam):
+        """Groupes de la base de cette famille qui ont un Original et un Stage1 de même taille."""
+        out = []
+        for gk, g in self.groups.get(brand, {}).items():
+            if self.labels.get(brand, {}).get(gk) == fam and "Stage1" in self._usable_stages(g):
+                out.append(gk)
+        return sorted(out)
+
+    def _adapte_result(self, brand, fam):
+        n = len(self._tf_groups(brand, fam))
+        m = {"brand": brand, "gkey": None, "ecu": fam, "status": "adapte", "how": "transfert", "alt": 0,
+             "file_stage": None, "stages": ["Stage1"], "ref": None, "n": n}
+        self.cur_match = m
+        return m
+
+    def _adapte_possible(self, brand, fam):
+        return fam in TF_FAMILIES and brand in self.ready and len(self._tf_groups(brand, fam)) >= TF_MIN_GOOD
+
+    @safe
+    def gen_status(self):
+        return self.gen_prog
 
     @safe
     def identify(self):
@@ -815,6 +1106,12 @@ class Api:
                     best, score = (b, gk), sc
         if best:
             return self._result(best[0], best[1], "variante", "numeros")
+        # 2 bis) logiciel absent de la base, mais famille connue et transférable (ex. EDC17C06)
+        fam = self._client_family()
+        if fam in TF_FAMILIES:
+            for b in sorted(self.ready):
+                if self._adapte_possible(b, fam):
+                    return self._adapte_result(b, fam)
         # 3) analyse pas encore finie : on passe en priorité les marques qui ont des fichiers de cette taille
         def prio(b):
             gs = self.groups.get(b, {})
@@ -822,7 +1119,8 @@ class Api:
             named = bool(ids) and any(ids & ids_in_name(os.path.basename(g["Original"][0])) for g in same)
             return (0 if named else 1, -len(same), b)
         waiting = [b for b in self._brands() if b not in self.ready and b not in self.failed
-                   and any("Original" in g and g["Original"][2] == size for g in self.groups.get(b, {}).values())]
+                   and (fam in TF_FAMILIES or
+                        any("Original" in g and g["Original"][2] == size for g in self.groups.get(b, {}).values()))]
         if waiting:
             with self.lock:
                 head = [self._current] if self._current else []
@@ -848,11 +1146,23 @@ class Api:
             exact = 1 if c.get("sha") == sha else 0
             sc = len(ids & set(c.get("ids", []))) * 2 + len(ids & ids_in_name(gk))
             cands.append((exact, sc, gk))
+        fam = self._client_family()
+        adapt_ok = ecu in TF_FAMILIES and fam in (None, ecu) and self._adapte_possible(brand, ecu)
         if not cands:
+            if adapt_ok:
+                return self._adapte_result(brand, ecu)
             self.cur_match = None
+            if fam and fam != ecu:
+                return {"stages": [], "status": "famille", "fam": fam}
             return {"stages": [], "status": "inconnu"}
         cands.sort(key=lambda x: (-x[0], -x[1], x[2]))
         exact, sc, gk = cands[0]
+        if not exact and sc == 0:
+            if adapt_ok:
+                return self._adapte_result(brand, ecu)      # aucun numéro en commun : transfert par repères
+            if fam and fam != ecu:
+                self.cur_match = None
+                return {"stages": [], "status": "famille", "fam": fam}
         if not exact and sc == 0 and len(cands) > 1:
             self.cur_match = None
             return {"stages": [], "status": "ambigu", "n": len(cands)}
@@ -872,6 +1182,8 @@ class Api:
                 return {"error": "Calculateur non trouvé dans la base pour ce fichier (marque / modèle / taille / numéros)."}
         if m.get("status") == "stage":
             return {"error": "SÉCURITÉ : ce fichier est déjà un %s de la base. Opération bloquée (pas d'empilage)." % m.get("file_stage")}
+        if m.get("status") == "adapte":
+            return self._generate_adapte(m["brand"], m["ecu"], stage)
         g = self.groups[m["brand"]][m["gkey"]]
         if stage not in self._usable_stages(g):
             return {"error": "Pas de %s dans la base pour ce calculateur." % stage}
@@ -890,6 +1202,12 @@ class Api:
         if pct > 25:
             return {"error": "Le %s de la base modifie %.0f %% du fichier : ce n'est probablement pas le même logiciel. Opération refusée." % (stage, pct)}
         mism = sum(1 for i in delta if inj[i] != base_ori[i])
+        if mism and self._adapte_possible(m["brand"], self.labels.get(m["brand"], {}).get(m["gkey"])) \
+                and self._client_family() in (None, self.labels.get(m["brand"], {}).get(m["gkey"])):
+            # mêmes numéros mais cartographies différentes : transfert par repères au lieu de la copie stricte
+            fam = self.labels[m["brand"]][m["gkey"]]
+            self._adapte_result(m["brand"], fam)
+            return self._generate_adapte(m["brand"], fam, stage)
         if mism:
             return {"error": "SÉCURITÉ : le fichier injecté diffère de l'original de la base sur %d octet(s) de la zone modifiée → fichier déjà modifié ou autre logiciel. Opération bloquée." % mism}
         for i in delta:
@@ -901,10 +1219,54 @@ class Api:
             cks = {"ok": False, "txt": "fichier différent de l'original de la base (VIN/immo…) : checksum à vérifier avant écriture"}
         self.result = bytes(inj)
         self.result_stage = stage
+        self.result_adapte = False
         return {"ok": True, "stage": stage, "changed": len(delta), "pct": round(pct, 3), "checksum": cks,
                 "rows": [], "chunks": (len(self.result) + CHUNK - 1) // CHUNK,
                 "modified_crc": "%08X" % (zlib.crc32(self.result) & 0xFFFFFFFF),
                 "ref": os.path.basename(g[stage][0])}
+
+    def _generate_adapte(self, brand, fam, stage):
+        """Stage pour un logiciel absent de la base : transfert par repères depuis les fichiers de la même famille."""
+        if stage != "Stage1":
+            return {"error": "Pour un logiciel absent de la base, seul le Stage 1 est disponible "
+                             "(pas assez de %s de cette famille dans la base pour une valeur fiable)." % stage.replace("Stage", "Stage ")}
+        gks = self._tf_groups(brand, fam)
+        gs = self.groups[brand]
+
+        def loader(gk):
+            def load():
+                return read_full(gs[gk]["Original"][0]), read_full(gs[gk]["Stage1"][0])
+            return load
+
+        def prog(phase, n, t):
+            self.gen_prog = {"phase": phase, "n": n, "t": t}
+
+        cands = [(os.path.basename(gs[gk]["Original"][0]), loader(gk)) for gk in gks]
+        self.gen_prog = {"phase": "tri", "n": 0, "t": len(cands)}
+        try:
+            res, rep = tf_generate(self.cur["data"], cands, prog)
+        finally:
+            self.gen_prog = None
+        if res is None:
+            _log("transfert %s refusé : %s" % (fam, rep.get("error")))
+            return {"error": rep.get("error", "Transfert impossible.")}
+        if len(res) != self.cur["size"]:
+            return {"error": "Erreur interne : taille du résultat différente du fichier injecté. Opération annulée."}
+        d0 = self.cur["data"]
+        changed = 0
+        for a in range(0, len(res), 4096):
+            if res[a:a + 4096] != d0[a:a + 4096]:
+                changed += sum(1 for i in range(a, min(a + 4096, len(res))) if res[i] != d0[i])
+        self.result = res
+        self.result_stage = stage
+        self.result_adapte = True
+        _log("transfert %s : %d valeurs, %d fichiers de la base, %d octets modifiés" % (fam, rep["words"], rep["sources"], changed))
+        return {"ok": True, "stage": stage, "changed": changed, "pct": round(changed * 100.0 / len(res), 3),
+                "checksum": {"ok": False, "txt": "Stage 1 adapté à un logiciel absent de la base : CHECKSUM À CORRIGER avant écriture"},
+                "rows": [], "chunks": (len(res) + CHUNK - 1) // CHUNK,
+                "modified_crc": "%08X" % (zlib.crc32(res) & 0xFFFFFFFF),
+                "ref": "%d fichiers %s de la base" % (rep["sources"], fam),
+                "adapte": True, "report": rep}
 
     @safe
     def read_chunk(self, kind, i):
@@ -919,7 +1281,8 @@ class Api:
         if self.result is None or not self.cur:
             return {"error": "Rien à sauvegarder : générez d'abord la cartographie."}
         src_dir = os.path.dirname(self.cur["path"])
-        default = "%s_HEXANIVO_%s.bin" % (os.path.splitext(self.cur["name"])[0][:80], self.result_stage or "modifie")
+        default = "%s_HEXANIVO_%s%s.bin" % (os.path.splitext(self.cur["name"])[0][:80], self.result_stage or "modifie",
+                                             "_ADAPTE_CHECKSUM_A_CORRIGER" if self.result_adapte else "")
         fallback, path = False, None
         try:
             r = webview.windows[0].create_file_dialog(_dlg("save"), directory=src_dir, save_filename=default)
@@ -1363,6 +1726,7 @@ addEventListener('resize',fit); fit();
 function toast(t){const e=$('toast');e.textContent=t;e.classList.add('show');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('show'),3600);}
 function setStep(i,s){const e=$('si'+i);e.classList.remove('done','run','pend');e.classList.add(s);
   const t=$('t_st'+i); t.style.color=(s==='run')?'#2bd283':'#fff'; t.style.fontWeight=(s==='run')?600:400; t.style.fontSize=(s==='run')?'20.5px':'19.4px';}
+function step4(txt,warn){const t=$('t_st4'); t.textContent=txt||'Correction du checksum'; if(warn) t.style.color='#f5902f';}
 function setBar(p){LAY.pct=p;$('barF').style.width=((450+LAY.dx)*p/100)+'px';$('barF').style.display=p>0?'block':'none';$('t_pct').textContent=Math.round(p)+' %';}
 function setPill(st){ const run=(st==='run'||st==='load');
   $('pi_run').style.display=run?'':'none'; $('pi_done').style.display=st==='done'?'':'none'; $('pi_idle').style.display=(st==='idle'||st==='ready')?'':'none';
@@ -1597,7 +1961,7 @@ $('selEcu').onchange=async e=>{
   const m=await api.match($('selBrand').value,v);
   if(m&&m.stages&&m.stages.length) await applyMatch(m,false);
   else { curMatch=null; setAvail([]); setStat('Non trouvé','warn');
-    toast(m&&m.status==='ambigu'?'Plusieurs calculateurs '+v+' possibles et aucun numéro dans le fichier : impossible de choisir automatiquement.':'Aucun calculateur '+v+' de la base ne correspond à ce fichier (taille / numéros).'); }
+    toast(m&&m.status==='ambigu'?'Plusieurs calculateurs '+v+' possibles et aucun numéro dans le fichier : impossible de choisir automatiquement.':m&&m.status==='famille'?'Ce fichier contient un '+m.fam+', pas un '+v+' : choix refusé.':'Aucun calculateur '+v+' de la base ne correspond à ce fichier (taille / numéros).'); }
 };
 async function applyMatch(m,announce=true){
   curMatch=(m&&m.brand)?m:null;
@@ -1613,6 +1977,7 @@ async function applyMatch(m,announce=true){
   const lst=st.map(s=>s.replace('Stage','Stage ')).join(', ');
   if(m.status==='stock'){ setStat('OK','ok'); if(announce) toast('Reconnu : '+m.brand+' · '+m.ecu+' — identique à l’original de la base. Disponible : '+(lst||'aucun stage')+(m.alt?' ('+m.alt+' autre(s) version(s) du même original dans la base)':'')); }
   else if(m.status==='stage'){ setStat('Déjà modifié','warn'); setAvail([]); setPill('idle'); $('t_pill').textContent='Fichier déjà modifié'; $('t_pill').style.color='#f5902f'; toast('Ce fichier est déjà le '+m.file_stage.replace('Stage','Stage ')+' de la base ('+m.brand+' · '+m.ecu+') : modification bloquée.'); }
+  else if(m.status==='adapte'){ setStat('Adapté','neutral'); toast('Reconnu par son contenu : '+m.brand+' · '+m.ecu+' — logiciel absent de la base. Stage 1 adapté disponible : les cartographies seront retrouvées dans ton fichier à partir de '+m.n+' fichiers '+m.ecu+' de la base. Checksum à corriger après génération.'); }
   else if(m.status==='variante'){ setStat('Variante','neutral'); if(announce) toast('Reconnu par ses numéros : '+m.brand+' · '+m.ecu+' — fichier différent de l’original (VIN/immo…). Disponible : '+(lst||'aucun stage')); }
   else { setStat('Non reconnu','warn'); setAvail([]); setPill('idle'); $('t_pill').textContent='Non reconnu'; $('t_pill').style.color='#f5902f'; toast('Calculateur non reconnu automatiquement — choisissez la marque puis le modèle.'); }
 }
@@ -1628,7 +1993,7 @@ async function identifyFlow(){
 }
 function idleUI(){
   showBrand(''); showEcu(''); ['v1','v2','v3'].forEach(k=>$('t_'+k).textContent='—'); setStat('—','neutral');
-  V.ori=null;V.n=0;V.len=0;resetMod(); [1,2,3,4].forEach(i=>setStep(i,'pend')); setBar(0); setPill('idle'); setAvail(null); pick(1);
+  V.ori=null;V.n=0;V.len=0;resetMod(); [1,2,3,4].forEach(i=>setStep(i,'pend')); step4(); setBar(0); setPill('idle'); setAvail(null); pick(1);
 }
 /* ---------- API (exe) ---------- */
 function A(){ if(api) return api; if(window.pywebview&&window.pywebview.api) api=window.pywebview.api; return api; }
@@ -1648,7 +2013,7 @@ async function importFile(){
   busy=true; imported=true; generated=false; curMatch=null; resetMod();
   $('t_v1').textContent=midTrunc(r.name,26); $('t_v1').title=r.name;
   $('t_v2').textContent=fmtSize(r.size); $('t_v3').textContent=r.checksum; V.crcOri=r.checksum;
-  [1,2,3,4].forEach(i=>setStep(i,'pend')); setStep(1,'run'); setPill('load'); setStat('…','neutral');
+  [1,2,3,4].forEach(i=>setStep(i,'pend')); step4(); setStep(1,'run'); setPill('load'); setStat('…','neutral');
   try{ V.ori=await loadBuf(a,'ori',r.chunks,r.size,2,15); }
   catch(e){ busy=false; imported=false; setStep(1,'pend'); setPill('idle'); setBar(0); toast('Lecture impossible : '+e.message); return; }
   V.len=r.size; V.n=Math.ceil(r.size/16); V.base=0; V.pos=0; drawMM(); draw();
@@ -1664,20 +2029,27 @@ async function generate(){
   if(!imported||!V.ori){toast('Importez d’abord un fichier ORI / BIN.');return;}
   if(avail&&!avail.length){toast(curMatch&&curMatch.status==='stage'?'Fichier déjà modifié : génération bloquée.':'Aucun stage disponible pour ce fichier dans la base.');return;}
   if(!b||!e){toast('Choisissez la marque et le calculateur.');return;}
-  busy=true; generated=false; resetMod(); setPill('run'); [1,2,3,4].forEach(i=>setStep(i,'pend'));
+  busy=true; generated=false; resetMod(); setPill('run'); [1,2,3,4].forEach(i=>setStep(i,'pend')); step4();
   setStep(1,'done'); setStep(2,'run'); setBar(25);
+  const adapt=curMatch&&curMatch.status==='adapte';
+  if(adapt) toast('Recherche des cartographies dans ton fichier à partir des fichiers '+e+' de la base…');
+  let gp=setInterval(async()=>{ try{ const g=await a.gen_status(); if(g&&g.t){ $('t_pill').textContent=(g.phase==='tri'?'Comparaison ':'Transfert ')+g.n+'/'+g.t; setBar(Math.round((g.phase==='tri'?25:30)+5*g.n/g.t)); } }catch(err){} },400);
   let r; try{ r=await a.generate(b,e,'Stage'+stage); }catch(err){ r={error:String(err)}; }
+  clearInterval(gp);
   if(r.error){busy=false; setStep(2,'pend'); setPill('ready'); setBar(15); setStat('Bloqué','bad'); toast('⚠ '+r.error); return;}
   setStep(2,'done'); setStep(3,'run'); setBar(35);
   try{ V.mod=await loadBuf(a,'mod',r.chunks,V.len,35,45); }
   catch(err){ busy=false; V.mod=null; setStep(3,'pend'); setPill('ready'); toast('Lecture du résultat impossible : '+err.message); return; }
   computeMask(); V.dim=false; drawMM();
   await runScan();
-  setStep(3,'done'); setStep(4,'run'); setBar(96); await sleep(260); setStep(4,'done'); setBar(100);
+  setStep(3,'done'); setStep(4,'run'); setBar(96); await sleep(260);
+  if(r.checksum&&r.checksum.ok) setStep(4,'done'); else { setStep(4,'pend'); step4(r.adapte?'Checksum non corrigé : à corriger':'Checksum non corrigé : à vérifier',true); }
+  setBar(100);
   $('t_v3').textContent=r.modified_crc||'—';
-  if(r.checksum&&r.checksum.ok) setStat('OK','ok'); else setStat('Checksum à vérifier','warn');
+  if(r.checksum&&r.checksum.ok) setStat('OK','ok'); else setStat(r.adapte?'Checksum à corriger':'Checksum à vérifier','warn');
   generated=true; busy=false; setPill('done'); goZone(0);
-  toast(V.nchg+' octets modifiés dans '+V.zones.length+' zone(s) — '+(r.checksum?r.checksum.txt:'')+'. Molette pour parcourir, clic sur « Zone » ou flèches ← → pour changer de zone.');
+  if(r.adapte&&r.report) toast('Stage 1 adapté : '+r.report.words+' valeurs modifiées ('+V.nchg+' octets, '+V.zones.length+' zone(s)), retrouvées à l’aide de '+r.report.sources+' fichiers de la base. ⚠ CHECKSUM À CORRIGER avant écriture dans le calculateur.');
+  else toast(V.nchg+' octets modifiés dans '+V.zones.length+' zone(s) — '+(r.checksum?r.checksum.txt:'')+'. Molette pour parcourir, clic sur « Zone » ou flèches ← → pour changer de zone.');
 }
 async function saveFile(){const a=A(); if(!a){toast('Aperçu : lancez HEXANIVO.exe pour sauvegarder.');return;}
   if(V.scan){stopScan(); await sleep(350);}
@@ -1685,7 +2057,7 @@ async function saveFile(){const a=A(); if(!a){toast('Aperçu : lancez HEXANIVO.e
   let r; try{ r=await a.save(); }catch(e){toast('Sauvegarde impossible : '+e);return;}
   if(!r) return; if(r.error){toast(r.error);return;}
   toast((r.fallback?'Fenêtre d’enregistrement indisponible — fichier enregistré à côté de l’original : ':'Fichier enregistré : ')+r.path+(r.ok?'  ✓ vérifié':'  ⚠ vérification échouée'));}
-function cksInfo(){toast('Checksum vérifié à chaque génération : conservé si le fichier est identique à l’original de la base, signalé sinon.');}
+function cksInfo(){toast('Checksum vérifié à chaque génération : conservé si le fichier est identique à l’original de la base, signalé sinon. Pour un Stage 1 adapté (logiciel absent de la base), le checksum doit être corrigé avec ton outil avant écriture.');}
 function pillClick(){ if(V.zones.length&&!V.scan) goZone((V.zi+1)%V.zones.length); }
 let IX=null;
 async function pollIndex(){

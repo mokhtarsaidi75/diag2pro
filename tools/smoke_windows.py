@@ -82,6 +82,24 @@ check("fichier déjà Stage 1 bloqué", m.get("status") == "stage" and m.get("st
 check("génération refusée sur fichier déjà modifié", "SÉCURITÉ" in (api.generate("BMW", "Bosch EDC17C06", "Stage1").get("error") or ""))
 
 
+# transfert vers un logiciel absent de la base (moteur seul, données synthétiques)
+import random as _rd
+_r = _rd.Random(7)
+_B = bytes(_r.randbytes(1 << 20))
+def _var(shift, tag):
+    d = bytearray(_B[:0x30000] + _r.randbytes(shift) + _B[0x30000:])[:1 << 20]
+    d[0x5000:0x5000 + len(tag)] = tag
+    s_ = bytearray(d)
+    for w in range(0x42000 + shift, 0x42400 + shift, 2):
+        v = int.from_bytes(s_[w:w + 2], "little"); s_[w:w + 2] = min(65535, v * 108 // 100).to_bytes(2, "little")
+    return bytes(d), bytes(s_)
+_src = [_var(2 * k + 2, b"SW%02d" % k) for k in range(6)]
+_cli, _exp = _var(40, b"CLIENT")
+_res, _rep = ep.tf_generate(_cli, [("src%d" % k, (lambda p=p: p)) for k, p in enumerate(_src)])
+check("transfert : Stage 1 adapté correct sur un logiciel inconnu", _res == _exp, _rep.get("error"))
+_res2, _rep2 = ep.tf_generate(_exp, [("src%d" % k, (lambda p=p: p)) for k, p in enumerate(_src)])
+check("transfert : fichier déjà modifié bloqué", _res2 is None and "SÉCURITÉ" in _rep2.get("error", ""), _rep2)
+
 try:
     from webview.util import parse_file_type
     for _f in ep.FILE_TYPES:

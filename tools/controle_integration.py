@@ -55,6 +55,22 @@ def build_base(bad_config=False):
             x = mk(2097152 if k % 2 == 0 else 524288, b"EDC16C34 0281012345"); y = bytearray(x); y[0x1000:0x1010] = b"\x01" * 16
             put(b, "%s_Modele_%d_Bosch_028101%04d_%04X.Original" % (b.replace(" ", "_"), k, k, k), x)
             put(b, "%s_Modele_%d_Bosch_028101%04d_%04X.Stage1" % (b.replace(" ", "_"), k, k, k + 7), y)
+    # BMW EDC17C06 : 6 autres logiciels de la même famille (cartographies décalées), sans numéro dans le contenu,
+    # pour le transfert vers un logiciel absent de la base
+    B = mk(2097152, b"/1/EDC17_C06/11/")
+    def variante(shift, tag):
+        d = bytearray(B[:0x30000] + rnd.randbytes(shift) + B[0x30000:])[:2097152]
+        d[0x5000:0x5000 + len(tag)] = tag
+        st = bytearray(d)
+        for w in range(0x42000 + shift, 0x42400 + shift, 2):
+            v = int.from_bytes(st[w:w + 2], "little"); st[w:w + 2] = min(65535, v * 108 // 100).to_bytes(2, "little")
+        return d, st
+    for k in range(6):
+        d, st = variante(2 * k + 2, b"SWTEST%02d" % k)
+        put("BMW", "BMW_120d_E87_2009_Turbo-Diesel__130KWKW_Bosch__O_TEST%d_A%03d.Original" % (k, k), d)
+        put("BMW", "BMW_120d_E87_2009_Turbo-Diesel__130KWKW_Bosch__O_TEST%d_B%03d.Stage1" % (k, k), st)
+    dc, stc = variante(40, b"SWCLIENT9")
+    F["c_adapt_attendu"] = bytes(stc)
     open(db + "/_A_VERIFIER_DIAG2PRO/BMW_piege_0001.Original", "wb").write(bytes(10))
     open(db + "/Claude outputs/BMW_piege_0002.Original", "wb").write(bytes(10))
     # fichiers « clients » (hors base)
@@ -65,6 +81,8 @@ def build_base(bad_config=False):
     v = bytearray(o2); v[0xF0000:0xF0008] = b"VINVINVI"; open(c + "client_335i_autre_vin.bin", "wb").write(v); F["c_var"] = c + "client_335i_autre_vin.bin"
     open(c + "inconnu.bin", "wb").write(mk(65536)); F["c_unk"] = c + "inconnu.bin"
     open(c + "client_320d_m47.bin", "wb").write(o4); F["c_m47"] = c + "client_320d_m47.bin"
+    open(c + "client_120d_logiciel_inconnu.bin", "wb").write(dc); F["c_adapt"] = c + "client_120d_logiciel_inconnu.bin"
+    open(c + "client_120d_deja_modifie.bin", "wb").write(stc); F["c_adapt_s1"] = c + "client_120d_deja_modifie.bin"
     F["base_s1"] = bytes(s1)
     if bad_config:
         open(HOME + "/.ecu_performance.json", "w").write(json.dumps({"base": "C"}))
@@ -144,6 +162,7 @@ def run(bad_config=False, tag="A"):
         # génération + sauvegarde
         ev("setTimeout(generate,0)"); pg.wait_for_function("()=>generated===true", timeout=60000); pg.wait_for_timeout(700); snap("3_generation")
         check("génération : octets modifiés en vert", ev("V.nchg") > 0, ev("V.nchg"))
+        check("fichier identique à l'original : « Correction du checksum » coché", ev("$('t_st4').textContent") == "Correction du checksum" and ev("$('si4').classList.contains('done')"), ev("$('t_st4').textContent"))
         outp = HOME + "/Desktop/Clients/resultat_stage1.bin"; win.next = [outp]
         ev("setTimeout(saveFile,0)"); pg.wait_for_timeout(1200); snap("4_sauvegarde")
         check("sauvegarde : fichier écrit", os.path.exists(outp))
@@ -162,6 +181,7 @@ def run(bad_config=False, tag="A"):
         check("MSD80 autre VIN : reconnu par numéros, Stage 1 + Stage 2 actifs", ev("$('t_ecu').textContent") == "Siemens MSD80" and ev("JSON.stringify(avail)") == '["Stage1","Stage2"]', (ev("$('t_ecu').textContent"), ev("JSON.stringify(avail)"), ev("$('t_ok').textContent")))
         ev("pick(2)"); ev("setTimeout(generate,0)"); pg.wait_for_function("()=>generated===true", timeout=60000); pg.wait_for_timeout(400)
         check("MSD80 variante : Stage 2 généré, checksum signalé « à vérifier »", ev("$('t_ok').textContent") == "Checksum à vérifier", ev("$('t_ok').textContent"))
+        check("MSD80 variante : journal « checksum non corrigé : à vérifier »", "à vérifier" in ev("$('t_st4').textContent") and not ev("$('si4').classList.contains('done')"), ev("$('t_st4').textContent"))
         # fichier inconnu
         win.next = [F["c_unk"]]; ev("setTimeout(importFile,0)"); pg.wait_for_function("()=>!busy && document.getElementById('t_ok').textContent!=='…'", timeout=60000); pg.wait_for_timeout(500); snap("7_inconnu")
         check("fichier inconnu : « Non reconnu », stages grisés", ev("$('t_ok').textContent") == "Non reconnu" and ev("['b_s1','b_s2','b_s3'].every(i=>$(i).classList.contains('off'))"))
@@ -170,6 +190,21 @@ def run(bad_config=False, tag="A"):
         check("E46 320d 136 ch (0281001445) : nommé « Bosch EDC15M »", ev("$('t_ecu').textContent") == "Bosch EDC15M", ev("$('t_ecu').textContent"))
         ev("$('selEcu').value='Bosch EDC15M'; $('selEcu').onchange({target:$('selEcu')})"); pg.wait_for_timeout(800)
         check("choix manuel du calculateur par son nom : Stage 1 actif", ev("JSON.stringify(avail)") == '["Stage1"]', ev("JSON.stringify(avail)"))
+        # EDC17C06 dont le logiciel n'est pas dans la base : Stage 1 adapté
+        win.next = [F["c_adapt"]]; ev("setTimeout(importFile,0)"); pg.wait_for_function("()=>!busy && document.getElementById('t_ok').textContent!=='…'", timeout=60000); pg.wait_for_timeout(500); snap("8_adapte")
+        check("EDC17C06 logiciel absent de la base : statut « Adapté », Stage 1 seul actif", ev("$('t_ok').textContent") == "Adapté" and ev("$('t_ecu').textContent") == "Bosch EDC17C06" and ev("JSON.stringify(avail)") == '["Stage1"]', (ev("$('t_ok').textContent"), ev("$('t_ecu').textContent"), ev("JSON.stringify(avail)")))
+        ev("pick(1)"); ev("setTimeout(generate,0)"); pg.wait_for_function("()=>generated===true || $('t_ok').textContent==='Bloqué'", timeout=60000); pg.wait_for_timeout(500); snap("9_adapte_genere")
+        check("Stage 1 adapté généré, statut « Checksum à corriger »", ev("generated") and ev("$('t_ok').textContent") == "Checksum à corriger", ev("$('t_ok').textContent"))
+        check("journal : checksum affiché « non corrigé », pas coché en vert", "non corrigé" in ev("$('t_st4').textContent") and not ev("$('si4').classList.contains('done')"), ev("$('t_st4').textContent"))
+        outa = HOME + "/Desktop/Clients/resultat_adapte.bin"; win.next = [outa]
+        ev("setTimeout(saveFile,0)"); pg.wait_for_timeout(1200)
+        check("nom proposé = …_HEXANIVO_Stage1_ADAPTE_CHECKSUM_A_CORRIGER.bin", win.calls[-1]["save_filename"].endswith("_HEXANIVO_Stage1_ADAPTE_CHECKSUM_A_CORRIGER.bin"), win.calls[-1]["save_filename"])
+        res = open(outa, "rb").read() if os.path.exists(outa) else b""
+        exp = F["c_adapt_attendu"]
+        check("Stage 1 adapté : cartographie modifiée au bon endroit (+8 %), rien d'autre", res == exp, "%d octets différents de l'attendu" % sum(1 for a, b2 in zip(res, exp) if a != b2) if res else "pas de fichier")
+        win.next = [F["c_adapt_s1"]]; ev("setTimeout(importFile,0)"); pg.wait_for_function("()=>!busy && document.getElementById('t_ok').textContent!=='…'", timeout=60000); pg.wait_for_timeout(400)
+        ev("pick(1)"); ev("setTimeout(generate,0)"); pg.wait_for_function("()=>!busy", timeout=60000); pg.wait_for_timeout(400); snap("10_adapte_deja_modifie")
+        check("EDC17C06 inconnu déjà modifié : génération bloquée", ev("$('t_ok').textContent") == "Bloqué" and not ev("generated"), ev("$('t_ok').textContent"))
         pg.wait_for_function("()=>IX&&IX.all_done", timeout=120000)
         check("analyse complète de la base terminée", ev("IX.all_done"), ev("JSON.stringify(IX)"))
         check("aucune fenêtre ouverte sans clic (hors import/enregistrement)", all(c["kind"] != "20" and "FOLDER" not in c["kind"] for c in win.calls), [c["kind"] for c in win.calls])

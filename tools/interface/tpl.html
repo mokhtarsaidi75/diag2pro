@@ -285,6 +285,7 @@ addEventListener('resize',fit); fit();
 function toast(t){const e=$('toast');e.textContent=t;e.classList.add('show');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('show'),3600);}
 function setStep(i,s){const e=$('si'+i);e.classList.remove('done','run','pend');e.classList.add(s);
   const t=$('t_st'+i); t.style.color=(s==='run')?'#2bd283':'#fff'; t.style.fontWeight=(s==='run')?600:400; t.style.fontSize=(s==='run')?'20.5px':'19.4px';}
+function step4(txt,warn){const t=$('t_st4'); t.textContent=txt||'Correction du checksum'; if(warn) t.style.color='#f5902f';}
 function setBar(p){LAY.pct=p;$('barF').style.width=((450+LAY.dx)*p/100)+'px';$('barF').style.display=p>0?'block':'none';$('t_pct').textContent=Math.round(p)+' %';}
 function setPill(st){ const run=(st==='run'||st==='load');
   $('pi_run').style.display=run?'':'none'; $('pi_done').style.display=st==='done'?'':'none'; $('pi_idle').style.display=(st==='idle'||st==='ready')?'':'none';
@@ -519,7 +520,7 @@ $('selEcu').onchange=async e=>{
   const m=await api.match($('selBrand').value,v);
   if(m&&m.stages&&m.stages.length) await applyMatch(m,false);
   else { curMatch=null; setAvail([]); setStat('Non trouvé','warn');
-    toast(m&&m.status==='ambigu'?'Plusieurs calculateurs '+v+' possibles et aucun numéro dans le fichier : impossible de choisir automatiquement.':'Aucun calculateur '+v+' de la base ne correspond à ce fichier (taille / numéros).'); }
+    toast(m&&m.status==='ambigu'?'Plusieurs calculateurs '+v+' possibles et aucun numéro dans le fichier : impossible de choisir automatiquement.':m&&m.status==='famille'?'Ce fichier contient un '+m.fam+', pas un '+v+' : choix refusé.':'Aucun calculateur '+v+' de la base ne correspond à ce fichier (taille / numéros).'); }
 };
 async function applyMatch(m,announce=true){
   curMatch=(m&&m.brand)?m:null;
@@ -535,6 +536,7 @@ async function applyMatch(m,announce=true){
   const lst=st.map(s=>s.replace('Stage','Stage ')).join(', ');
   if(m.status==='stock'){ setStat('OK','ok'); if(announce) toast('Reconnu : '+m.brand+' · '+m.ecu+' — identique à l’original de la base. Disponible : '+(lst||'aucun stage')+(m.alt?' ('+m.alt+' autre(s) version(s) du même original dans la base)':'')); }
   else if(m.status==='stage'){ setStat('Déjà modifié','warn'); setAvail([]); setPill('idle'); $('t_pill').textContent='Fichier déjà modifié'; $('t_pill').style.color='#f5902f'; toast('Ce fichier est déjà le '+m.file_stage.replace('Stage','Stage ')+' de la base ('+m.brand+' · '+m.ecu+') : modification bloquée.'); }
+  else if(m.status==='adapte'){ setStat('Adapté','neutral'); toast('Reconnu par son contenu : '+m.brand+' · '+m.ecu+' — logiciel absent de la base. Stage 1 adapté disponible : les cartographies seront retrouvées dans ton fichier à partir de '+m.n+' fichiers '+m.ecu+' de la base. Checksum à corriger après génération.'); }
   else if(m.status==='variante'){ setStat('Variante','neutral'); if(announce) toast('Reconnu par ses numéros : '+m.brand+' · '+m.ecu+' — fichier différent de l’original (VIN/immo…). Disponible : '+(lst||'aucun stage')); }
   else { setStat('Non reconnu','warn'); setAvail([]); setPill('idle'); $('t_pill').textContent='Non reconnu'; $('t_pill').style.color='#f5902f'; toast('Calculateur non reconnu automatiquement — choisissez la marque puis le modèle.'); }
 }
@@ -550,7 +552,7 @@ async function identifyFlow(){
 }
 function idleUI(){
   showBrand(''); showEcu(''); ['v1','v2','v3'].forEach(k=>$('t_'+k).textContent='—'); setStat('—','neutral');
-  V.ori=null;V.n=0;V.len=0;resetMod(); [1,2,3,4].forEach(i=>setStep(i,'pend')); setBar(0); setPill('idle'); setAvail(null); pick(1);
+  V.ori=null;V.n=0;V.len=0;resetMod(); [1,2,3,4].forEach(i=>setStep(i,'pend')); step4(); setBar(0); setPill('idle'); setAvail(null); pick(1);
 }
 /* ---------- API (exe) ---------- */
 function A(){ if(api) return api; if(window.pywebview&&window.pywebview.api) api=window.pywebview.api; return api; }
@@ -570,7 +572,7 @@ async function importFile(){
   busy=true; imported=true; generated=false; curMatch=null; resetMod();
   $('t_v1').textContent=midTrunc(r.name,26); $('t_v1').title=r.name;
   $('t_v2').textContent=fmtSize(r.size); $('t_v3').textContent=r.checksum; V.crcOri=r.checksum;
-  [1,2,3,4].forEach(i=>setStep(i,'pend')); setStep(1,'run'); setPill('load'); setStat('…','neutral');
+  [1,2,3,4].forEach(i=>setStep(i,'pend')); step4(); setStep(1,'run'); setPill('load'); setStat('…','neutral');
   try{ V.ori=await loadBuf(a,'ori',r.chunks,r.size,2,15); }
   catch(e){ busy=false; imported=false; setStep(1,'pend'); setPill('idle'); setBar(0); toast('Lecture impossible : '+e.message); return; }
   V.len=r.size; V.n=Math.ceil(r.size/16); V.base=0; V.pos=0; drawMM(); draw();
@@ -586,20 +588,27 @@ async function generate(){
   if(!imported||!V.ori){toast('Importez d’abord un fichier ORI / BIN.');return;}
   if(avail&&!avail.length){toast(curMatch&&curMatch.status==='stage'?'Fichier déjà modifié : génération bloquée.':'Aucun stage disponible pour ce fichier dans la base.');return;}
   if(!b||!e){toast('Choisissez la marque et le calculateur.');return;}
-  busy=true; generated=false; resetMod(); setPill('run'); [1,2,3,4].forEach(i=>setStep(i,'pend'));
+  busy=true; generated=false; resetMod(); setPill('run'); [1,2,3,4].forEach(i=>setStep(i,'pend')); step4();
   setStep(1,'done'); setStep(2,'run'); setBar(25);
+  const adapt=curMatch&&curMatch.status==='adapte';
+  if(adapt) toast('Recherche des cartographies dans ton fichier à partir des fichiers '+e+' de la base…');
+  let gp=setInterval(async()=>{ try{ const g=await a.gen_status(); if(g&&g.t){ $('t_pill').textContent=(g.phase==='tri'?'Comparaison ':'Transfert ')+g.n+'/'+g.t; setBar(Math.round((g.phase==='tri'?25:30)+5*g.n/g.t)); } }catch(err){} },400);
   let r; try{ r=await a.generate(b,e,'Stage'+stage); }catch(err){ r={error:String(err)}; }
+  clearInterval(gp);
   if(r.error){busy=false; setStep(2,'pend'); setPill('ready'); setBar(15); setStat('Bloqué','bad'); toast('⚠ '+r.error); return;}
   setStep(2,'done'); setStep(3,'run'); setBar(35);
   try{ V.mod=await loadBuf(a,'mod',r.chunks,V.len,35,45); }
   catch(err){ busy=false; V.mod=null; setStep(3,'pend'); setPill('ready'); toast('Lecture du résultat impossible : '+err.message); return; }
   computeMask(); V.dim=false; drawMM();
   await runScan();
-  setStep(3,'done'); setStep(4,'run'); setBar(96); await sleep(260); setStep(4,'done'); setBar(100);
+  setStep(3,'done'); setStep(4,'run'); setBar(96); await sleep(260);
+  if(r.checksum&&r.checksum.ok) setStep(4,'done'); else { setStep(4,'pend'); step4(r.adapte?'Checksum non corrigé : à corriger':'Checksum non corrigé : à vérifier',true); }
+  setBar(100);
   $('t_v3').textContent=r.modified_crc||'—';
-  if(r.checksum&&r.checksum.ok) setStat('OK','ok'); else setStat('Checksum à vérifier','warn');
+  if(r.checksum&&r.checksum.ok) setStat('OK','ok'); else setStat(r.adapte?'Checksum à corriger':'Checksum à vérifier','warn');
   generated=true; busy=false; setPill('done'); goZone(0);
-  toast(V.nchg+' octets modifiés dans '+V.zones.length+' zone(s) — '+(r.checksum?r.checksum.txt:'')+'. Molette pour parcourir, clic sur « Zone » ou flèches ← → pour changer de zone.');
+  if(r.adapte&&r.report) toast('Stage 1 adapté : '+r.report.words+' valeurs modifiées ('+V.nchg+' octets, '+V.zones.length+' zone(s)), retrouvées à l’aide de '+r.report.sources+' fichiers de la base. ⚠ CHECKSUM À CORRIGER avant écriture dans le calculateur.');
+  else toast(V.nchg+' octets modifiés dans '+V.zones.length+' zone(s) — '+(r.checksum?r.checksum.txt:'')+'. Molette pour parcourir, clic sur « Zone » ou flèches ← → pour changer de zone.');
 }
 async function saveFile(){const a=A(); if(!a){toast('Aperçu : lancez HEXANIVO.exe pour sauvegarder.');return;}
   if(V.scan){stopScan(); await sleep(350);}
@@ -607,7 +616,7 @@ async function saveFile(){const a=A(); if(!a){toast('Aperçu : lancez HEXANIVO.e
   let r; try{ r=await a.save(); }catch(e){toast('Sauvegarde impossible : '+e);return;}
   if(!r) return; if(r.error){toast(r.error);return;}
   toast((r.fallback?'Fenêtre d’enregistrement indisponible — fichier enregistré à côté de l’original : ':'Fichier enregistré : ')+r.path+(r.ok?'  ✓ vérifié':'  ⚠ vérification échouée'));}
-function cksInfo(){toast('Checksum vérifié à chaque génération : conservé si le fichier est identique à l’original de la base, signalé sinon.');}
+function cksInfo(){toast('Checksum vérifié à chaque génération : conservé si le fichier est identique à l’original de la base, signalé sinon. Pour un Stage 1 adapté (logiciel absent de la base), le checksum doit être corrigé avec ton outil avant écriture.');}
 function pillClick(){ if(V.zones.length&&!V.scan) goZone((V.zi+1)%V.zones.length); }
 let IX=null;
 async function pollIndex(){
