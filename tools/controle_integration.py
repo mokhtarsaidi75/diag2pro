@@ -5,7 +5,7 @@ Les fenêtres Windows (ouvrir / enregistrer / dossier) sont simulées et journal
 import os, sys, json, types, random, time, shutil, hashlib, importlib.util
 os.environ["PLAYWRIGHT_BROWSERS_PATH"] = "/opt/pw-browsers"
 ROOT = "/tmp/hxint"; HOME = ROOT + "/home"
-APP = "/home/claude/diag2pro/ecu_performance.py"
+APP = os.environ.get("HX_APP", "/home/claude/diag2pro/ecu_performance.py")
 OUT = ROOT + "/captures"
 RES = []
 def check(nom, ok, detail=""):
@@ -42,7 +42,14 @@ def build_base(bad_config=False):
     o3 = mk(32768); t3 = bytearray(o3); t3[0x5000:0x5020] = b"\x55" * 32
     F["bmw_m13_ori"] = put("BMW", "BMW_E30_325i_1990_Benzin___125KWKW_Bosch_0261200153_Bosch__355367_A98D.Original", o3)
     put("BMW", "BMW_E30_325i_1990_Benzin___125KWKW_Bosch_0261200153_Bosch__355367_B111.Stage1", t3)
-    # autres marques (dont des fichiers de 2 Mo pour forcer l'attente)
+    # BMW sans nom de famille dans le contenu : nommés par le n° hardware (EDC15M, EDC1.3.1) — jamais par le numéro
+    o4 = mk(262144); t4 = bytearray(o4); t4[0x8000:0x8040] = b"\x66" * 64
+    F["bmw_m47_ori"] = put("BMW", "BMW_E46_320D_2001_Turbodiesel___100KWKW_Bosch_0281001445_Bosch__351343-344_298A.Original", o4)
+    put("BMW", "BMW_E46_320D_2001_Turbodiesel___100KWKW_Bosch_0281001445_Bosch__351343-344_2A11.Stage1", t4)
+    o5 = mk(32768); t5 = bytearray(o5); t5[0x3000:0x3010] = b"\x77" * 16
+    put("BMW", "BMW_E36_325TDS_1996_Turbodiesel___105.2KWKW_Bosch_0281001201_Bosch__355705_8000.Original", o5)
+    put("BMW", "BMW_E36_325TDS_1996_Turbodiesel___105.2KWKW_Bosch_0281001201_Bosch__355705_8111.Stage1", t5)
+    # autres marques (dont des fichiers de 2 Mo) : présentes dans la base mais NON proposées (BMW uniquement pour l'instant)
     for b in ("Audi", "Peugeot", "Renault", "VW", "Mercedes Benz", "Volvo"):
         for k in range(6):
             x = mk(2097152 if k % 2 == 0 else 524288, b"EDC16C34 0281012345"); y = bytearray(x); y[0x1000:0x1010] = b"\x01" * 16
@@ -57,6 +64,7 @@ def build_base(bad_config=False):
     open(c + "client_e30.bin", "wb").write(o3); F["c_m13"] = c + "client_e30.bin"
     v = bytearray(o2); v[0xF0000:0xF0008] = b"VINVINVI"; open(c + "client_335i_autre_vin.bin", "wb").write(v); F["c_var"] = c + "client_335i_autre_vin.bin"
     open(c + "inconnu.bin", "wb").write(mk(65536)); F["c_unk"] = c + "inconnu.bin"
+    open(c + "client_320d_m47.bin", "wb").write(o4); F["c_m47"] = c + "client_320d_m47.bin"
     F["base_s1"] = bytes(s1)
     if bad_config:
         open(HOME + "/.ecu_performance.json", "w").write(json.dumps({"base": "C"}))
@@ -78,7 +86,7 @@ def load_app():
     spec = importlib.util.spec_from_file_location("hexanivo_app", APP); ep = importlib.util.module_from_spec(spec); spec.loader.exec_module(ep)
     real = ep.read_full
     def slow(p, tries=8):  # première analyse volontairement lente, pour tester l'attente
-        time.sleep(0.03); return real(p, tries)
+        time.sleep(float(os.environ.get("HX_SLOW", "0.25"))); return real(p, tries)   # analyse lente, comme au 1er lancement sur la vraie base
     ep.read_full = slow
     return ep, win
 
@@ -106,18 +114,31 @@ def run(bad_config=False, tag="A"):
         check("aucune fenêtre ouverte au démarrage", len(win.calls) == 0, win.calls)
         check("base trouvée automatiquement", (api.base or "").endswith("DIAG2PRO PACK STAGE1.2.3"), api.base)
         opts = ev("[...document.getElementById('selBrand').options].map(o=>o.value).filter(Boolean)")
-        check("marques dans le menu (BMW, Audi…)", "BMW" in opts and "Audi" in opts, opts)
+        check("une seule marque dans le menu : BMW", opts == ["BMW"], opts)
+        check("les autres marques de la base ne sont pas analysées", sorted(api.groups) == ["BMW"], sorted(api.groups))
         check("dossiers _A_VERIFIER / Claude outputs ignorés", all("piege" not in os.path.basename(x) for b_ in api.brand_files.values() for x in b_))
         snap("1_demarrage")
-        # import immédiat d'un BMW, pendant la première analyse
-        win.next = [F["c_ori"]]; ev("setTimeout(importFile,0)")
+        # choix de la marque plusieurs fois de suite pendant l'analyse (cause du bouton « Importer » bloqué)
+        for v in ("BMW", "", "BMW", "", "BMW"):
+            ev("$('selBrand').value=%r; $('selBrand').onchange({target:$('selBrand')})" % v); pg.wait_for_timeout(60)
+        pg.wait_for_timeout(300)
+        check("pendant l'analyse, rien ne bloque le bouton Importer", ev("busy") is False, ev("busy"))
+        # vrai clic souris au centre du bouton « Importer » (vérifie aussi qu'aucun élément ne le recouvre)
+        box = ev("(()=>{const r=document.querySelector('[onclick=\"importFile()\"]').getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2]})()")
+        top_el = ev("(()=>{const e=document.elementFromPoint(%f,%f);return e?e.getAttribute('onclick'):null})()" % tuple(box))
+        check("le bouton Importer est cliquable (rien par-dessus)", top_el == "importFile()", top_el)
+        n0 = len(win.calls); win.next = [F["c_ori"]]; pg.mouse.click(*box)
+        pg.wait_for_timeout(400)
+        check("clic sur Importer : l'explorateur de fichiers s'ouvre", len(win.calls) == n0 + 1 and win.calls[-1]["kind"] in ("10", "FileDialog.OPEN"), win.calls[n0:])
         pg.wait_for_function("()=>!busy && imported && document.getElementById('t_ok').textContent!=='…' && document.getElementById('t_pill').textContent.indexOf('Identification')<0", timeout=60000)
         pg.wait_for_timeout(600); snap("2_import_bmw")
         check("marque reconnue automatiquement = BMW", ev("$('selBrand').value") == "BMW", ev("$('selBrand').value"))
         check("logo BMW affiché", ev("!!document.querySelector('#blogoBox img')"))
         check("calculateur affiché = Bosch EDC17C06", ev("$('t_ecu').textContent") == "Bosch EDC17C06", ev("$('t_ecu').textContent"))
         ecus = ev("[...$('selEcu').options].map(o=>o.value).filter(Boolean)")
-        check("menu calculateurs BMW rempli", len(ecus) >= 2, ecus)
+        import re as _re
+        check("menu calculateurs BMW : noms de famille attendus", {"Bosch EDC17C06", "Siemens MSD80", "Bosch M1.1", "Bosch EDC15M", "Bosch EDC1.3.1"} <= set(ecus), ecus)
+        check("menu calculateurs : aucun numéro hardware, aucun nom vague", all(not _re.search(r"\d{6}", e) and e not in ("Bosch", "Siemens", "Autre", "Bosch DDE") for e in ecus), ecus)
         check("seul Stage 1 actif (Stage 2 DPF_OFF écarté)", ev("JSON.stringify(avail)") == '["Stage1"]' and ev("$('b_s2').classList.contains('off') && $('b_s3').classList.contains('off') && !$('b_s1').classList.contains('off')"), ev("JSON.stringify(avail)"))
         check("statut = OK (identique à l'original)", ev("$('t_ok').textContent") == "OK")
         # génération + sauvegarde
@@ -135,7 +156,7 @@ def run(bad_config=False, tag="A"):
         check("dialogue d'import ouvert dans le dernier dossier utilisé", win.calls[-1]["directory"].endswith("Clients"), win.calls[-1]["directory"])
         # ancien Motronic sans numéros
         win.next = [F["c_m13"]]; ev("setTimeout(importFile,0)"); pg.wait_for_function("()=>!busy && document.getElementById('t_ok').textContent!=='…'", timeout=60000); pg.wait_for_timeout(500)
-        check("Motronic 32 Ko sans numéro : reconnu à l'identique", ev("$('selBrand').value") == "BMW" and ev("$('t_ok').textContent") == "OK" and ev("JSON.stringify(avail)") == '["Stage1"]', (ev("$('t_ecu').textContent"), ev("JSON.stringify(avail)")))
+        check("E30 0261200153 : reconnu, nommé « Bosch M1.1 »", ev("$('selBrand').value") == "BMW" and ev("$('t_ecu').textContent") == "Bosch M1.1" and ev("$('t_ok').textContent") == "OK" and ev("JSON.stringify(avail)") == '["Stage1"]', (ev("$('t_ecu').textContent"), ev("JSON.stringify(avail)")))
         # variante (autre VIN)
         win.next = [F["c_var"]]; ev("setTimeout(importFile,0)"); pg.wait_for_function("()=>!busy && document.getElementById('t_ok').textContent!=='…'", timeout=60000); pg.wait_for_timeout(500); snap("6_variante")
         check("MSD80 autre VIN : reconnu par numéros, Stage 1 + Stage 2 actifs", ev("$('t_ecu').textContent") == "Siemens MSD80" and ev("JSON.stringify(avail)") == '["Stage1","Stage2"]', (ev("$('t_ecu').textContent"), ev("JSON.stringify(avail)"), ev("$('t_ok').textContent")))
@@ -144,9 +165,11 @@ def run(bad_config=False, tag="A"):
         # fichier inconnu
         win.next = [F["c_unk"]]; ev("setTimeout(importFile,0)"); pg.wait_for_function("()=>!busy && document.getElementById('t_ok').textContent!=='…'", timeout=60000); pg.wait_for_timeout(500); snap("7_inconnu")
         check("fichier inconnu : « Non reconnu », stages grisés", ev("$('t_ok').textContent") == "Non reconnu" and ev("['b_s1','b_s2','b_s3'].every(i=>$(i).classList.contains('off'))"))
-        # choix manuel d'une marque
-        ev("$('selBrand').value='Audi'; $('selBrand').onchange({target:$('selBrand')})"); pg.wait_for_timeout(2500)
-        check("choix manuel Audi : liste des calculateurs remplie", len(ev("[...$('selEcu').options].map(o=>o.value).filter(Boolean)")) >= 1)
+        # choix manuel : BMW puis un calculateur par son nom de famille
+        win.next = [F["c_m47"]]; ev("setTimeout(importFile,0)"); pg.wait_for_function("()=>!busy && document.getElementById('t_ok').textContent!=='…'", timeout=60000); pg.wait_for_timeout(400)
+        check("E46 320d 136 ch (0281001445) : nommé « Bosch EDC15M »", ev("$('t_ecu').textContent") == "Bosch EDC15M", ev("$('t_ecu').textContent"))
+        ev("$('selEcu').value='Bosch EDC15M'; $('selEcu').onchange({target:$('selEcu')})"); pg.wait_for_timeout(800)
+        check("choix manuel du calculateur par son nom : Stage 1 actif", ev("JSON.stringify(avail)") == '["Stage1"]', ev("JSON.stringify(avail)"))
         pg.wait_for_function("()=>IX&&IX.all_done", timeout=120000)
         check("analyse complète de la base terminée", ev("IX.all_done"), ev("JSON.stringify(IX)"))
         check("aucune fenêtre ouverte sans clic (hors import/enregistrement)", all(c["kind"] != "20" and "FOLDER" not in c["kind"] for c in win.calls), [c["kind"] for c in win.calls])

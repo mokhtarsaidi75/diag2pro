@@ -83,3 +83,16 @@ check("génération refusée sur fichier déjà modifié", "SÉCURITÉ" in (api.
 
 print("\n%s" % ("TOUS LES CONTROLES WINDOWS SONT OK" if not FAIL else "ECHECS : %s" % FAIL))
 sys.exit(1 if FAIL else 0)
+
+# --- filtre de la fenêtre « Ouvrir » accepté par la vraie bibliothèque pywebview (cause possible d'un import sans réaction)
+try:
+    from webview.util import parse_file_type
+    import importlib.util as _iu
+    _s = _iu.spec_from_file_location("hx_ft", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ecu_performance.py"))
+    _src = open(_s.origin, encoding="utf-8").read()
+    _ft = eval(_src.split("FILE_TYPES = ", 1)[1].split("\n", 1)[0])
+    for _f in _ft:
+        parse_file_type(_f)
+    print("OK   filtre de fichiers accepté par pywebview :", _ft)
+except ImportError:
+    print("--   parse_file_type absent de cette version de pywebview (repli sans filtre prévu)")

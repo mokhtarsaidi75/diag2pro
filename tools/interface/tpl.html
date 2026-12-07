@@ -487,25 +487,31 @@ async function logoFor(b){const box=$('blogoBox'); if(api&&b){try{const d=await 
 function fillSelect(sel,items,ph){sel.innerHTML='<option value="">'+ph+'</option>'+items.map(x=>'<option>'+x+'</option>').join('');}
 function showBrand(b){$('t_brand').textContent=b||'Choisir une marque'; $('t_brand').style.color=b?'#fff':'#8b9894'; $('t_brand').style.transform=b?'':'translateX(-85px)'; logoFor(b);}
 function showEcu(v){$('t_ecu').textContent=v||'Choisir un calculateur'; $('t_ecu').style.color=v?'#fff':'#8b9894';}
-async function indexBrand(b){
-  const a=A(); if(!a||!b) return;
-  let st=await a.index_brand(b); if(!st||st.error||st.done) return;
-  const wasBusy=busy; busy=true; setPill('load');
+/* Analyse d'une marque choisie dans le menu : n'utilise JAMAIS le verrou « busy »
+   (l'import et la génération restent toujours disponibles pendant l'analyse). */
+let brandReq=0;
+async function indexBrand(b,req){
+  const a=A(); if(!a||!b) return true;
+  let st=await a.index_brand(b); if(!st||st.error||st.done) return true;
   while(st&&!st.error&&!st.done){
-    $('t_pill').textContent='Analyse '+b+' : '+st.n+' / '+st.total;
+    if(req!==brandReq) return false;                       // une autre marque a été choisie entre-temps
+    if(!busy&&!imported){ setPill('load'); $('t_pill').textContent=st.total?('Analyse '+b+' '+st.n+'/'+st.total):('Analyse '+b+'…'); }
     await sleep(300); st=await a.index_brand(b);
   }
-  busy=wasBusy; setPill(imported?'ready':'idle');
+  if(!busy) setPill(imported?'ready':'idle');
   if(st&&st.error) toast(st.error);
+  return req===brandReq;
 }
 $('selBrand').onchange=async e=>{
   const b=e.target.value; if(e.target.blur) e.target.blur(); showBrand(b); showEcu('');
+  const req=++brandReq;
   fillSelect($('selEcu'),[],'—');
   if(!api||!b) return;
-  await indexBrand(b);
+  if(!(await indexBrand(b,req))) return;
   let ec=[]; try{ec=await api.get_ecus(b);}catch(err){toast('Erreur : '+err);} if(ec&&ec.error){toast(ec.error);ec=[];}
+  if(req!==brandReq) return;                               // réponse périmée : on n'écrase pas la liste de la marque affichée
   fillSelect($('selEcu'),ec,'—');
-  if(imported&&(!curMatch||curMatch.brand!==b)){ const m=await api.identify(); if(m&&m.brand===b) await applyMatch(m,false); else if(!curMatch) setAvail([]); }
+  if(imported&&!busy&&(!curMatch||curMatch.brand!==b)){ const m=await api.identify(); if(req===brandReq&&m&&m.brand===b) await applyMatch(m,false); else if(!curMatch) setAvail([]); }
 };
 $('selEcu').onchange=async e=>{
   const v=e.target.value; if(e.target.blur) e.target.blur(); showEcu(v);
@@ -528,14 +534,18 @@ async function applyMatch(m,announce=true){
   setAvail(st);
   const lst=st.map(s=>s.replace('Stage','Stage ')).join(', ');
   if(m.status==='stock'){ setStat('OK','ok'); if(announce) toast('Reconnu : '+m.brand+' · '+m.ecu+' — identique à l’original de la base. Disponible : '+(lst||'aucun stage')+(m.alt?' ('+m.alt+' autre(s) version(s) du même original dans la base)':'')); }
-  else if(m.status==='stage'){ setStat('Déjà modifié','warn'); setAvail([]); toast('Ce fichier est déjà le '+m.file_stage.replace('Stage','Stage ')+' de la base ('+m.brand+' · '+m.ecu+') : modification bloquée.'); }
+  else if(m.status==='stage'){ setStat('Déjà modifié','warn'); setAvail([]); setPill('idle'); $('t_pill').textContent='Fichier déjà modifié'; $('t_pill').style.color='#f5902f'; toast('Ce fichier est déjà le '+m.file_stage.replace('Stage','Stage ')+' de la base ('+m.brand+' · '+m.ecu+') : modification bloquée.'); }
   else if(m.status==='variante'){ setStat('Variante','neutral'); if(announce) toast('Reconnu par ses numéros : '+m.brand+' · '+m.ecu+' — fichier différent de l’original (VIN/immo…). Disponible : '+(lst||'aucun stage')); }
-  else { setStat('Non reconnu','warn'); setAvail([]); toast('Calculateur non reconnu automatiquement — choisissez la marque puis le modèle.'); }
+  else { setStat('Non reconnu','warn'); setAvail([]); setPill('idle'); $('t_pill').textContent='Non reconnu'; $('t_pill').style.color='#f5902f'; toast('Calculateur non reconnu automatiquement — choisissez la marque puis le modèle.'); }
 }
 async function identifyFlow(){
-  const a=A(); let m=await a.identify();
-  for(let k=0;k<3&&m&&m.index_needed;k++){ await indexBrand(m.index_needed); m=await a.identify(); }
-  if(m&&!m.brand&&!m.error&&$('selBrand').value){ await indexBrand($('selBrand').value); m=await a.identify(); }
+  const a=A(); let m=await a.identify(), told=false;
+  while(m&&m.pending){
+    if(!told){ toast('Première analyse de ta base en cours : le fichier sera reconnu automatiquement dès que sa marque sera analysée.'); told=true; }
+    setPill('load'); $('t_pill').textContent='Identification '+m.done+'/'+m.total;
+    await sleep(700); m=await a.identify();
+  }
+  setPill('ready');
   await applyMatch(m,true);
 }
 function idleUI(){
@@ -546,12 +556,17 @@ function idleUI(){
 function A(){ if(api) return api; if(window.pywebview&&window.pywebview.api) api=window.pywebview.api; return api; }
 function win(c){const a=A(); if(!a) return; try{({min:()=>a.win_min(),max:()=>a.win_max(),close:()=>a.win_close()})[c]();}catch(e){}}
 async function chooseBase(){const a=A(); if(!a||busy) return; let st; try{st=await a.choose_base();}catch(e){toast('Erreur : '+e);return;}
-  if(st.error){toast(st.error);return;} brands=st.brands||[]; fillSelect($('selBrand'),brands,'—'); toast(st.base?('Base : '+st.base+' — '+brands.length+' marques'):'Aucun dossier choisi');}
+  if(st.error){toast(st.error);return;} brands=st.brands||[]; fillSelect($('selBrand'),brands,'—'); toast(st.base?('Base : '+st.base+' — '+brands.length+' marques'):'Aucun dossier choisi');
+  if(brands.length){ try{ await a.index_all(); }catch(e){} pollIndex(); }}
+let opening=false;
 async function importFile(){
   const a=A(); if(!a){toast('Aperçu : lancez HEXANIVO.exe pour importer un fichier.');return;}
-  if(busy){toast('Opération en cours…');return;}
-  let r; try{ r=await a.import_file(); }catch(e){toast('Import impossible : '+e);return;}
-  if(!r) return; if(r.error){toast(r.error);return;}
+  if(busy){toast(V.scan?'Génération en cours : patientez quelques secondes.':'Lecture du fichier en cours : patientez.');return;}
+  if(opening) return;
+  opening=true; toast('Ouverture de l’explorateur de fichiers…');
+  let r; try{ r=await a.import_file(); }catch(e){ opening=false; toast('Import impossible : '+(e&&e.message?e.message:e)); return; }
+  opening=false;
+  if(!r){ toast('Aucun fichier choisi.'); return; } if(r.error){toast(r.error);return;}
   busy=true; imported=true; generated=false; curMatch=null; resetMod();
   $('t_v1').textContent=midTrunc(r.name,26); $('t_v1').title=r.name;
   $('t_v2').textContent=fmtSize(r.size); $('t_v3').textContent=r.checksum; V.crcOri=r.checksum;
@@ -594,13 +609,27 @@ async function saveFile(){const a=A(); if(!a){toast('Aperçu : lancez HEXANIVO.e
   toast((r.fallback?'Fenêtre d’enregistrement indisponible — fichier enregistré à côté de l’original : ':'Fichier enregistré : ')+r.path+(r.ok?'  ✓ vérifié':'  ⚠ vérification échouée'));}
 function cksInfo(){toast('Checksum vérifié à chaque génération : conservé si le fichier est identique à l’original de la base, signalé sinon.');}
 function pillClick(){ if(V.zones.length&&!V.scan) goZone((V.zi+1)%V.zones.length); }
+let IX=null;
+async function pollIndex(){
+  const a=A(); if(!a) return;
+  while(true){
+    let st; try{ st=await a.index_status(); }catch(e){ return; }
+    if(!st||st.error) return;
+    IX=st;
+    if(!busy&&!imported){ setPill(st.all_done?'idle':'load');
+      $('t_pill').textContent= st.all_done?('Base prête : '+st.total+' marques'):('Analyse base '+st.done+'/'+st.total); }
+    if(st.all_done) return;
+    await sleep(800);
+  }
+}
 async function realBoot(){
   api=window.pywebview.api; idleUI();
   let st; try{ st=await api.state(); }catch(e){ toast('Erreur de démarrage : '+e); return; }
   if(st.error){toast(st.error);return;}
-  if(!st.base){toast('Choisissez le dossier de votre base (STAGE 1/2/3 + originaux).'); try{st=await api.choose_base();}catch(e){}}
   brands=(st&&st.brands)||[]; fillSelect($('selBrand'),brands,'—');
-  if(!brands.length) toast('Base vide ou non reconnue — cliquez sur le logo HEXANIVO pour choisir le dossier.');
+  if(!brands.length){ toast('Base DIAG2PRO introuvable — clique sur le logo HEXANIVO pour indiquer son dossier.'); $('t_pill').textContent='Base introuvable'; return; }
+  try{ await api.index_all(); }catch(e){}
+  pollIndex();
 }
 /* ---------- aperçu (identique à la maquette) ---------- */
 const DEMO_ROWS=[
