@@ -22,6 +22,11 @@ jobs:
       - name: Install deps
         run: pip install pyinstaller pywebview
 
+      - name: Controle Windows (moteur + pywebview) avant fabrication
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python tools/smoke_windows.py
+
       - name: Build Nettoyeur
         run: pyinstaller --onefile --windowed --name "DIAG2PRO-Nettoyeur" cleaner.py
 

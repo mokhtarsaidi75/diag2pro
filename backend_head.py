@@ -178,6 +178,11 @@ class Api:
         self.sha_idx = collections.defaultdict(list)  # sha -> [(marque, gkey, stage)]
         self.progress = {}      # marque -> [faits, total, en_cours]
         self.lock = threading.Lock()
+        self.failed = set()     # marques dont l'analyse a échoué (pour ne pas boucler)
+        self._queue = []        # marques à analyser, dans l'ordre
+        self._current = None    # marque en cours d'analyse
+        self._worker = None
+        self.last_dir = ""
         self.cur = None         # fichier injecté {path,data,name,size,sha,ids}
         self.cur_match = None   # {"brand","gkey","label","status","stages",...}
         self.result = None
@@ -190,14 +195,16 @@ class Api:
     def _load_cfg(self):
         try:
             with open(CONFIG, encoding="utf-8") as f:
-                self.base = json.load(f).get("base")
+                c = json.load(f)
+            self.base = c.get("base")
+            self.last_dir = c.get("last_dir", "") or ""
         except Exception:
             self.base = None
 
     def _save_cfg(self):
         try:
             with open(CONFIG, "w", encoding="utf-8") as f:
-                json.dump({"base": self.base}, f)
+                json.dump({"base": self.base, "last_dir": self.last_dir}, f)
         except Exception:
             pass
 
@@ -251,19 +258,92 @@ class Api:
     def _brands(self):
         return sorted(b for b, gs in self.groups.items() if any(self._usable_stages(g) for g in gs.values()))
 
+    def _looks_like_base(self, d):
+        """Vrai si le dossier contient au moins 2 sous-dossiers (marques) avec des fichiers .Original/.StageX."""
+        n = 0
+        try:
+            subs = [e for e in os.scandir(d) if e.is_dir()]
+        except OSError:
+            return False
+        for e in subs[:300]:
+            if e.name.lower() in SKIP_DIRS or e.name.startswith("."):
+                continue
+            try:
+                for i, f in enumerate(os.scandir(e.path)):
+                    if i > 80:
+                        break
+                    if stage_of(f.name)[0]:
+                        n += 1
+                        break
+            except OSError:
+                pass
+            if n >= 2:
+                return True
+        return False
+
+    def _resolve_base(self, c):
+        """Accepte le dossier DATABASE ou directement le dossier PACK ; renvoie le dossier dont les sous-dossiers sont les marques."""
+        if not c or not os.path.isdir(c):
+            return None
+        try:
+            kids = [e.path for e in os.scandir(c) if e.is_dir()]
+        except OSError:
+            return None
+        for k in kids:
+            if "pack" in os.path.basename(k).lower() and self._looks_like_base(k):
+                return k
+        if self._looks_like_base(c):
+            return c
+        for k in kids:
+            if os.path.basename(k).lower() not in SKIP_DIRS and self._looks_like_base(k):
+                return k
+        return None
+
+    def _find_base(self):
+        """Cherche la base sans ouvrir de fenêtre : dossier enregistré, puis dossiers « DIAG2PRO… »
+        à côté du logiciel, dans le dossier utilisateur, le Bureau, Documents, Téléchargements."""
+        cands = [self.base] if self.base else []
+        for r in (_exe_dir(), HOME, os.path.join(HOME, "Desktop"), os.path.join(HOME, "Bureau"),
+                  os.path.join(HOME, "Documents"), os.path.join(HOME, "Downloads"), os.path.join(HOME, "Téléchargements")):
+            try:
+                for e in os.scandir(r):
+                    if e.is_dir() and "diag2pro" in e.name.lower():
+                        cands.append(e.path)
+            except OSError:
+                pass
+        for c in cands:
+            b = self._resolve_base(c)
+            if b:
+                return b
+        return None
+
     @safe
     def state(self):
+        if not (self.base and os.path.isdir(self.base) and self._looks_like_base(self.base)):
+            b = self._find_base()
+            if b and b != self.base:
+                self.base = b
+                self._save_cfg()
         if self.base and os.path.isdir(self.base) and not self.groups:
             self._scan_names()
         return {"base": self.base, "brands": self._brands()}
 
     @safe
     def choose_base(self):
-        r = webview.windows[0].create_file_dialog(_dlg("folder"))
+        """Uniquement sur clic de l'utilisateur (logo HEXANIVO)."""
+        r = webview.windows[0].create_file_dialog(_dlg("folder"), directory=self.base or HOME)
         if r:
-            self.base = r if isinstance(r, str) else r[0]
+            picked = r if isinstance(r, str) else r[0]
+            b = self._resolve_base(picked)
+            if not b:
+                return {"base": self.base, "brands": self._brands(),
+                        "error": "Ce dossier ne contient pas de base Stage (sous-dossiers par marque avec fichiers .Original / .Stage1…)."}
+            self.base = b
             self._save_cfg()
+            with self.lock:
+                self._queue = []
             self._scan_names()
+            self.failed = set()
         return {"base": self.base, "brands": self._brands()}
 
     # ---------- base : contenu (une fois par marque, mémorisé) ----------
@@ -322,18 +402,66 @@ class Api:
             if brand in self.progress:
                 self.progress[brand][2] = False
 
+    def _ensure_worker(self):
+        with self.lock:
+            if self._worker is not None:
+                return
+            self._worker = threading.Thread(target=self._worker_loop, daemon=True)
+            self._worker.start()
+
+    def _worker_loop(self):
+        while True:
+            with self.lock:
+                q = [b for b in self._queue if b not in self.ready and b not in self.failed and b in self.groups]
+                self._queue = q
+                if not q:
+                    self._current = None
+                    self._worker = None
+                    return
+                b = q[0]
+                self._current = b
+            self._index_worker(b)
+            with self.lock:
+                if b not in self.ready:
+                    self.failed.add(b)
+                if b in self._queue:
+                    self._queue.remove(b)
+                self._current = None
+
+    def _status(self):
+        bs = self._brands()
+        done = sum(1 for b in bs if b in self.ready or b in self.failed)
+        cur = self._current
+        p = self.progress.get(cur, [0, 0, False]) if cur else [0, 0, False]
+        return {"done": done, "total": len(bs), "all_done": done >= len(bs), "brand": cur, "n": p[0], "t": p[1]}
+
+    @safe
+    def index_all(self):
+        """Analyse toute la base, marque par marque (une seule fois : le résultat est mémorisé)."""
+        with self.lock:
+            known = set(self._queue)
+            self._queue += [b for b in self._brands() if b not in self.ready and b not in known]
+        self._ensure_worker()
+        return self._status()
+
+    @safe
+    def index_status(self):
+        return self._status()
+
     @safe
     def index_brand(self, brand):
+        """Marque choisie dans le menu : elle passe en priorité."""
         if not brand or brand not in self.groups:
             return {"done": True, "n": 0, "total": 0}
-        if brand in self.ready:
+        if brand in self.ready or brand in self.failed:
             return {"done": True, "n": 1, "total": 1}
-        p = self.progress.get(brand)
-        if not p or not p[2]:
-            self.progress[brand] = [0, 1, True]
-            threading.Thread(target=self._index_worker, args=(brand,), daemon=True).start()
-        n, t, running = self.progress[brand]
-        return {"done": brand in self.ready, "n": n, "total": t}
+        with self.lock:
+            q = [b for b in self._queue if b != brand]
+            head = [self._current] if self._current and self._current != brand else []
+            self._queue = head + [brand] + [b for b in q if b not in head]
+        self._ensure_worker()
+        p = self.progress.get(brand, [0, 0, False])
+        return {"done": False, "n": p[0], "total": p[1]}
 
     @safe
     def get_ecus(self, brand):
@@ -344,11 +472,14 @@ class Api:
     # ---------- import ----------
     @safe
     def import_file(self):
-        r = webview.windows[0].create_file_dialog(_dlg("open"), allow_multiple=False,
+        start = self.last_dir if self.last_dir and os.path.isdir(self.last_dir) else ""
+        r = webview.windows[0].create_file_dialog(_dlg("open"), directory=start, allow_multiple=False,
                                                   file_types=("Fichiers ECU (*.ori;*.bin;*.*)", "Tous (*.*)"))
         if not r:
             return None
         path = r if isinstance(r, str) else r[0]
+        self.last_dir = os.path.dirname(path)
+        self._save_cfg()
         data = read_full(path)
         self.cur = {"path": path, "data": data, "name": os.path.basename(path), "size": len(data),
                     "sha": hashlib.sha1(data).hexdigest(), "ids": ids_in_bytes(data)}
@@ -382,7 +513,7 @@ class Api:
             return {"error": "Aucun fichier importé."}
         sha, size, ids = self.cur["sha"], self.cur["size"], self.cur["ids"]
         # 1) contenu identique à un fichier de la base
-        hits = self.sha_idx.get(sha, [])
+        hits = list(self.sha_idx.get(sha, []))
         oh = [(b, gk) for b, gk, st in hits if st == "Original"]
         if oh:
             b, gk = self._pick_primary(oh)
@@ -393,7 +524,7 @@ class Api:
             return self._result(b, gk, "stage", "exact", stage_of_file=st)
         # 2) mêmes numéros (Bosch / logiciel / Siemens) et même taille, dans les marques déjà analysées
         best, score = None, 0
-        for b in self.ready:
+        for b in list(self.ready):
             for gk, g in self.groups.get(b, {}).items():
                 st = self._usable_stages(g)
                 if not st or g["Original"][2] != size:
@@ -404,14 +535,23 @@ class Api:
                     best, score = (b, gk), sc
         if best:
             return self._result(best[0], best[1], "variante", "numeros")
-        # 3) marque probable d'après les noms de la base -> l'analyser d'abord
-        if ids:
-            for b, gs in self.groups.items():
-                if b in self.ready:
-                    continue
-                for gk, g in gs.items():
-                    if "Original" in g and g["Original"][2] == size and ids & ids_in_name(os.path.basename(g["Original"][0])):
-                        return {"index_needed": b}
+        # 3) analyse pas encore finie : on passe en priorité les marques qui ont des fichiers de cette taille
+        def prio(b):
+            gs = self.groups.get(b, {})
+            same = [g for g in gs.values() if "Original" in g and g["Original"][2] == size]
+            named = bool(ids) and any(ids & ids_in_name(os.path.basename(g["Original"][0])) for g in same)
+            return (0 if named else 1, -len(same), b)
+        waiting = [b for b in self._brands() if b not in self.ready and b not in self.failed
+                   and any("Original" in g and g["Original"][2] == size for g in self.groups.get(b, {}).values())]
+        if waiting:
+            with self.lock:
+                head = [self._current] if self._current else []
+                self._queue = head + sorted([b for b in waiting if b not in head], key=prio) + \
+                              [b for b in self._queue if b not in waiting and b not in head]
+            self._ensure_worker()
+            st = self._status()
+            st.update({"pending": True, "stages": [], "waiting": len(waiting)})
+            return st
         return {"status": "inconnu", "stages": []}
 
     @safe
