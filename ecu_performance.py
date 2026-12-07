@@ -1,17 +1,25 @@
 # -*- coding: utf-8 -*-
 """
-ECU PERFORMANCE — application de préparation Stage 1/2/3 (v1)
-Travaille SUR le fichier injecté : apprend la modification (original -> stage)
-depuis la base locale, l'applique au fichier client avec vérification de sécurité,
-affiche le diff, puis sauvegarde. Checksum : garanti correct quand le fichier
-correspond au stock de la base ; signalé sinon. 100% local.
+HEXANIVO — préparation Stage 1/2/3 sur le fichier du client, à partir de la base locale.
+- Identifie le calculateur par son CONTENU (empreinte exacte, numéros Bosch/Siemens,
+  type écrit dans le fichier), jamais par le nom du fichier client.
+- N'active que les stages réellement présents dans la base pour ce calculateur.
+- Applique la modification (original -> stage) au fichier client avec contrôle de sécurité.
+- N'utilise jamais les fichiers « anti-pollution » (DPF/EGR/AdBlue/…), immo ou Vmax.
+100 % local : aucun fichier ne quitte le PC.
 """
-import os, re, json, hashlib, base64, collections, threading, zlib, time, traceback, functools
+import os, re, sys, json, hashlib, base64, collections, threading, zlib, time, traceback, functools
 import webview
 
-CONFIG = os.path.join(os.path.expanduser("~"), ".ecu_performance.json")
-LOG = os.path.join(os.path.expanduser("~"), "HEXANIVO_journal.txt")
-CHUNK = 1 << 20   # transfert du fichier vers l'interface par blocs de 1 Mo
+HOME = os.path.expanduser("~")
+CONFIG = os.path.join(HOME, ".ecu_performance.json")
+CACHE = os.path.join(HOME, ".hexanivo_index.json")
+LOG = os.path.join(HOME, "HEXANIVO_journal.txt")
+CHUNK = 1 << 20          # transfert du fichier vers l'interface par blocs de 1 Mo
+REAL_STAGES = ("Stage1", "Stage2", "Stage3")
+SKIP_DIRS = ("_a_verifier_diag2pro", "claude outputs")
+EXCL = ("dpf", "fap", "egr", "adblue", "scr", "dtc", "cat", "lambda", "off", "flap", "swirl",
+        "nox", "o2", "mappack", "immo", "vmax", "pop", "burble", "launch")
 
 def _log(msg):
     try:
@@ -28,8 +36,26 @@ def long_path(p):
             return "\\\\?\\" + ap
     return p
 
-NOMS = {"import_file": "Import", "generate": "Génération", "save": "Sauvegarde",
-        "choose_base": "Choix de la base", "read_chunk": "Lecture", "state": "Démarrage", "get_ecus": "Calculateurs"}
+def read_full(p, tries=8):
+    """Lecture complète et vérifiée : octets lus = taille du fichier. En cas de coupure, reprise à l'octet exact."""
+    size = os.stat(long_path(p)).st_size
+    buf = bytearray()
+    for _ in range(tries):
+        with open(long_path(p), "rb") as f:
+            f.seek(len(buf))
+            while len(buf) < size:
+                chunk = f.read(min(65536, size - len(buf)))
+                if not chunk:
+                    break
+                buf += chunk
+        if len(buf) == size:
+            return bytes(buf)
+        time.sleep(0.05)
+    raise IOError("lecture incomplète de %s (%d / %d octets)" % (os.path.basename(p), len(buf), size))
+
+NOMS = {"import_file": "Import", "identify": "Identification", "generate": "Génération", "save": "Sauvegarde",
+        "choose_base": "Choix de la base", "read_chunk": "Lecture", "state": "Démarrage", "get_ecus": "Calculateurs",
+        "index_brand": "Analyse de la base", "match": "Recherche du calculateur"}
 
 def safe(fn):
     @functools.wraps(fn)
@@ -46,58 +72,121 @@ def _dlg(kind):
     if FD is not None:
         return {"open": FD.OPEN, "folder": FD.FOLDER, "save": FD.SAVE}[kind]
     return {"open": webview.OPEN_DIALOG, "folder": webview.FOLDER_DIALOG, "save": webview.SAVE_DIALOG}[kind]
-REAL_STAGES = ("Stage1", "Stage2", "Stage3")
 
-# ---------------- utilitaires base ----------------
+# ---------------- noms de fichiers de la base ----------------
 def stage_of(name):
-    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
-    low = name.lower()
-    if "original" in ext: return "Original"
-    if "stage1" in ext: return "Stage1"
-    if "stage2" in ext: return "Stage2"
-    if "stage3" in ext: return "Stage3"
-    return None
+    """(stage, rang) ; rang 0 = version standard, 1 = variante (Stage1+++…). (None, 9) = fichier écarté."""
+    e = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    if any(x in e for x in EXCL):
+        return None, 9
+    if e.startswith("original"):
+        return "Original", (0 if e == "original" else 1)
+    m = re.match(r"stage([123])(.*)$", e)
+    if not m or m.group(2)[:1].isdigit():
+        return None, 9
+    return "Stage" + m.group(1), (0 if m.group(2) == "" else 1)
 
 def group_key(name):
     no_ext = name.rsplit(".", 1)[0] if "." in name else name
     parts = no_ext.split("_")
-    if len(parts) > 1 and all(c in "0123456789abcdefABCDEF" for c in parts[-1]) and 3 <= len(parts[-1]) <= 5:
+    if len(parts) > 1 and re.fullmatch(r"[0-9A-Fa-f]{3,5}", parts[-1]):
         parts = parts[:-1]
     return "_".join(parts)
 
-def detect_ecu_label(name):
-    for pat in [r"EDC17C\w+", r"EDC17CP\w+", r"EDC16CP\w+", r"EDC16C\w+", r"EDC16U\w+",
-                r"MED17\.\d+\.\d+", r"MED17\.\d+", r"MED17", r"MEDV?17", r"ME17\.\d+", r"MED9\.\d+",
-                r"ME7\.\d+\.\d+", r"ME7\.\d+", r"ME7", r"EDC17", r"EDC16", r"EDC15",
-                r"MG1\w*", r"MD1\w*", r"SID\d+\w*", r"DCM\d\.\d", r"CRD\d", r"SIMOS\d*\.?\d*", r"MSA\d+"]:
-        m = re.search(pat, name, re.I)
+# ---------------- identification par le contenu ----------------
+HW_RE = re.compile(rb"(02[68]1[0-9]{6})")
+SW_RE = re.compile(rb"(10[34]7[0-9A-Z]{6})")
+SIE_RE = re.compile(rb"(5WK9[0-9]{4})")
+LABEL_RULES = [
+    ("EDC17", re.compile(rb"EDC17[_ ]?(C[P]?[0-9]{2}|U[0-9]{2})")),
+    ("EDC16", re.compile(rb"EDC16[_ ]?(C[P]?[0-9]{2}|U[0-9]{2})")),
+    ("EDC15", re.compile(rb"EDC15[_ ]?(C[0-9]{1,2}|P[0-9]?|M|V[0-9]?)")),
+    ("MEVD17", re.compile(rb"MEV?D17[._ ]?([0-9])[._ ]?([0-9])?")),
+    ("MED17", re.compile(rb"MED17[._ ]?([0-9])[._ ]?([0-9])?")),
+    ("MSD8", re.compile(rb"MSD8([0-9])")),
+    ("MSV", re.compile(rb"MSV([789][0-9])")),
+    ("MSS", re.compile(rb"MSS([5-7][0-9])")),
+    ("MS4", re.compile(rb"MS4([0-5])[._ ]?([0-9])")),
+    ("MED9", re.compile(rb"MED9[._]([0-9])")),
+    ("ME9", re.compile(rb"ME9[._]([0-9])")),
+    ("ME7", re.compile(rb"ME7[._]([0-9])[._]?([0-9])?")),
+    ("M", re.compile(rb"(?<![A-Za-z0-9])M([1-5])[._]([0-9])(?:[._]([0-9]))?(?![0-9])")),
+    ("DDE", re.compile(rb"DDE([0-9])?[._ ]?([0-9]{1,2})?")),
+]
+SIEMENS_FAM = ("MSD", "MSV", "MSS", "MS4")
+
+def _fmt(k, m):
+    g = [x.decode() for x in m.groups() if x]
+    if k in ("EDC17", "EDC16", "EDC15"): return k + g[0]
+    if k in ("MEVD17", "MED17"): return k + "." + ".".join(g)
+    if k == "MSD8": return "MSD8" + g[0]
+    if k in ("MSV", "MSS"): return k + g[0]
+    if k == "MS4": return "MS4%s.%s" % (g[0], g[1])
+    if k in ("MED9", "ME9"): return k + "." + g[0]
+    if k == "ME7": return "ME7." + ".".join(g)
+    if k == "DDE": return ("DDE" + ".".join(g)) if g else "DDE"
+    return "M" + ".".join(g)
+
+def label_from_content(d):
+    for k, rx in LABEL_RULES:
+        c = collections.Counter(_fmt(k, m) for m in rx.finditer(d))
+        if c:
+            lab = c.most_common(1)[0][0]
+            return ("Siemens " if k.startswith(SIEMENS_FAM) else "Bosch ") + lab
+    c = collections.Counter(m.group(1).decode() for m in HW_RE.finditer(d))
+    if c:
+        return "Bosch " + c.most_common(1)[0][0]
+    return None
+
+MAKERS = ("Bosch", "Siemens", "Continental", "Delphi", "Marelli", "Denso", "Valeo", "Sagem", "Visteon", "Kefico", "Temic", "Lucas", "Trw")
+def label_from_name(n):
+    for pat in [r"EDC17C\w{2,3}", r"EDC17CP\w{2}", r"EDC16CP\w{2}", r"EDC16C\w{2}", r"EDC16U\w{2}", r"EDC15\w{1,3}",
+                r"MED17\.\d+\.\d+", r"MEVD17\.\d+", r"MED9\.\d+", r"ME7\.\d+\.\d+", r"ME7\.\d+", r"SID\d+\w*",
+                r"SIMOS\d*\.?\d*", r"MG1\w*", r"MD1\w*", r"DCM\d\.\d", r"PCR\d\.\d"]:
+        m = re.search(pat, n, re.I)
         if m: return m.group().upper()
-    m = re.search(r"Bosch_?(\d{9,10})", name)
-    if m: return "Bosch " + m.group(1)
-    for maker in ("Delphi", "Siemens", "Continental", "Marelli", "Temic", "Kefico", "Sagem", "Valeo", "Bosch", "Trw"):
-        if re.search(maker, name, re.I): return maker
-    return "Autre"
+    m = re.search(r"(%s)_+(02[68]1[0-9]{6}|5WK9[0-9]{4})" % "|".join(MAKERS), n, re.I)
+    if m: return "%s %s" % (m.group(1).capitalize(), m.group(2).upper())
+    m = re.search(r"(%s)" % "|".join(MAKERS), n, re.I)
+    return m.group(1).capitalize() if m else "Autre"
 
-BOSCH_RE = re.compile(rb"0\d{9}")
-
-def ids_in_bytes(data):
-    return set(m.group().decode() for m in BOSCH_RE.finditer(data[:len(data)]))
+def ids_in_bytes(d):
+    s = set(m.group(1).decode() for m in HW_RE.finditer(d))
+    s |= set(m.group(1).decode() for m in SW_RE.finditer(d))
+    s |= set(m.group(1).decode() for m in SIE_RE.finditer(d))
+    return s
 
 def ids_in_name(name):
-    return set(re.findall(r"0\d{9}", name))
+    return set(re.findall(r"02[68]1[0-9]{6}|10[34]7[0-9A-Z]{6}|5WK9[0-9]{4}", name.upper()))
+
+def _exe_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+LOGOS_EMBED = {"bmw": "data:image/png;base64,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"}
 
 
 class Api:
     def __init__(self):
         self.base = None
-        self.index = {}   # brand -> ecu -> { gkey: {Original:path, Stage1:path,...} }
-        self.bosch_map = collections.defaultdict(list)  # bosch number -> [(brand,ecu,gkey)]
-        self.cur = None   # fichier injecté courant {path,data,name,size}
+        self.groups = {}        # marque -> gkey -> {stage: (chemin, rang, taille)}
+        self.brand_files = {}   # marque -> [chemins]
+        self.cache = {}         # chemin -> {"s","m","sha","lab","ids"}
+        self.ready = set()      # marques analysées (contenu)
+        self.labels = {}        # marque -> gkey -> libellé calculateur
+        self.sha_idx = collections.defaultdict(list)  # sha -> [(marque, gkey, stage)]
+        self.progress = {}      # marque -> [faits, total, en_cours]
+        self.lock = threading.Lock()
+        self.cur = None         # fichier injecté {path,data,name,size,sha,ids}
+        self.cur_match = None   # {"brand","gkey","label","status","stages",...}
         self.result = None
         self.result_stage = None
+        self._maxed = True
         self._load_cfg()
+        self._load_cache()
 
-    # ---------- config ----------
+    # ---------- configuration / mémoire ----------
     def _load_cfg(self):
         try:
             with open(CONFIG, encoding="utf-8") as f:
@@ -112,182 +201,290 @@ class Api:
         except Exception:
             pass
 
-    # ---------- base ----------
+    def _load_cache(self):
+        try:
+            with open(CACHE, encoding="utf-8") as f:
+                c = json.load(f)
+            if c.get("v") == 2:
+                self.cache = c.get("files", {})
+        except Exception:
+            self.cache = {}
+
+    def _save_cache(self):
+        try:
+            tmp = CACHE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"v": 2, "files": self.cache}, f)
+            os.replace(tmp, CACHE)
+        except Exception as e:
+            _log("cache non enregistré : %s" % e)
+
+    # ---------- base : noms (rapide) ----------
+    def _scan_names(self):
+        self.groups, self.brand_files = {}, {}
+        self.ready, self.labels, self.sha_idx = set(), {}, collections.defaultdict(list)
+        if not (self.base and os.path.isdir(self.base)):
+            return
+        for dp, dirs, files in os.walk(self.base):
+            dirs[:] = [d for d in dirs if d.lower() not in SKIP_DIRS and not d.startswith(".")]
+            for fn in files:
+                st, rk = stage_of(fn)
+                if st is None:
+                    continue
+                p = os.path.join(dp, fn)
+                brand = os.path.basename(dp)
+                try:
+                    size = os.path.getsize(long_path(p))
+                except OSError:
+                    continue
+                g = self.groups.setdefault(brand, {}).setdefault(group_key(fn), {})
+                if st not in g or rk < g[st][1] or (rk == g[st][1] and fn < os.path.basename(g[st][0])):
+                    g[st] = (p, rk, size)
+                self.brand_files.setdefault(brand, []).append(p)
+
+    def _usable_stages(self, g):
+        if "Original" not in g:
+            return []
+        osz = g["Original"][2]
+        return [s for s in REAL_STAGES if s in g and g[s][2] == osz]
+
+    def _brands(self):
+        return sorted(b for b, gs in self.groups.items() if any(self._usable_stages(g) for g in gs.values()))
+
     @safe
     def state(self):
-        if self.base and os.path.isdir(self.base) and not self.index:
-            self._index()
-        return {"base": self.base, "brands": sorted(self.index.keys())}
+        if self.base and os.path.isdir(self.base) and not self.groups:
+            self._scan_names()
+        return {"base": self.base, "brands": self._brands()}
 
     @safe
     def choose_base(self):
-        w = webview.windows[0]
-        r = w.create_file_dialog(_dlg("folder"))
-        if not r: return {"base": self.base, "brands": sorted(self.index.keys())}
-        self.base = r[0]
-        self._save_cfg()
-        self._index()
-        return {"base": self.base, "brands": sorted(self.index.keys())}
+        r = webview.windows[0].create_file_dialog(_dlg("folder"))
+        if r:
+            self.base = r if isinstance(r, str) else r[0]
+            self._save_cfg()
+            self._scan_names()
+        return {"base": self.base, "brands": self._brands()}
 
-    def _index(self):
-        self.index = {}
-        self.bosch_map = collections.defaultdict(list)
-        base = self.base
-        for dp, dirs, files in os.walk(base):
-            if "_A_VERIFIER_DIAG2PRO" in dp.split(os.sep): continue
-            for fn in files:
-                st = stage_of(fn)
-                if st is None: continue
-                brand = os.path.basename(os.path.dirname(os.path.join(dp, fn)))
-                ecu = detect_ecu_label(fn)
-                gk = group_key(fn)
-                self.index.setdefault(brand, {}).setdefault(ecu, {}).setdefault(gk, {})[st] = os.path.join(dp, fn)
-                for bn in ids_in_name(fn):
-                    self.bosch_map[bn].append((brand, ecu, gk))
+    # ---------- base : contenu (une fois par marque, mémorisé) ----------
+    def _index_worker(self, brand):
+        try:
+            gs = self.groups.get(brand, {})
+            paths = []
+            for g in gs.values():
+                if not self._usable_stages(g):
+                    continue
+                for st, (p, rk, sz) in g.items():
+                    if st == "Original" or st in REAL_STAGES:
+                        paths.append((p, st))
+            self.progress[brand] = [0, len(paths), True]
+            changed = False
+            for i, (p, st) in enumerate(paths):
+                try:
+                    stt = os.stat(long_path(p))
+                except OSError:
+                    self.progress[brand][0] = i + 1
+                    continue
+                c = self.cache.get(p)
+                if not c or c.get("s") != stt.st_size or abs(c.get("m", 0) - stt.st_mtime) > 1:
+                    try:
+                        d = read_full(p)
+                    except (IOError, OSError) as e:
+                        _log(str(e)); self.progress[brand][0] = i + 1
+                        continue
+                    c = {"s": stt.st_size, "m": stt.st_mtime, "sha": hashlib.sha1(d).hexdigest(),
+                         "lab": label_from_content(d) if st == "Original" else None,
+                         "ids": sorted(ids_in_bytes(d))[:12]}
+                    self.cache[p] = c
+                    changed = True
+                self.progress[brand][0] = i + 1
+            labels, idx = {}, []
+            for gk, g in gs.items():
+                if not self._usable_stages(g):
+                    continue
+                o = g["Original"][0]
+                labels[gk] = (self.cache.get(o, {}).get("lab")) or label_from_name(os.path.basename(o))
+                for st, (p, rk, sz) in g.items():
+                    c = self.cache.get(p)
+                    if c:
+                        idx.append((c["sha"], (brand, gk, st)))
+            with self.lock:
+                self.labels[brand] = labels
+                for sha, v in idx:
+                    if v not in self.sha_idx[sha]:
+                        self.sha_idx[sha].append(v)
+                self.ready.add(brand)
+            if changed:
+                self._save_cache()
+        except Exception as e:
+            _log("analyse %s : %s\n%s" % (brand, e, traceback.format_exc()))
+        finally:
+            if brand in self.progress:
+                self.progress[brand][2] = False
 
+    @safe
+    def index_brand(self, brand):
+        if not brand or brand not in self.groups:
+            return {"done": True, "n": 0, "total": 0}
+        if brand in self.ready:
+            return {"done": True, "n": 1, "total": 1}
+        p = self.progress.get(brand)
+        if not p or not p[2]:
+            self.progress[brand] = [0, 1, True]
+            threading.Thread(target=self._index_worker, args=(brand,), daemon=True).start()
+        n, t, running = self.progress[brand]
+        return {"done": brand in self.ready, "n": n, "total": t}
+
+    @safe
     def get_ecus(self, brand):
-        return sorted(self.index.get(brand, {}).keys())
+        if brand not in self.ready:
+            return []
+        return sorted(set(self.labels.get(brand, {}).values()), key=lambda s: s.lower())
 
     # ---------- import ----------
     @safe
     def import_file(self):
-        w = webview.windows[0]
-        r = w.create_file_dialog(_dlg("open"), allow_multiple=False,
-                                 file_types=("Fichiers ECU (*.ori;*.bin;*.*)", "Tous (*.*)"))
-        if not r: return None
+        r = webview.windows[0].create_file_dialog(_dlg("open"), allow_multiple=False,
+                                                  file_types=("Fichiers ECU (*.ori;*.bin;*.*)", "Tous (*.*)"))
+        if not r:
+            return None
         path = r if isinstance(r, str) else r[0]
-        try:
-            with open(long_path(path), "rb") as f: data = f.read()
-        except Exception as e:
-            return {"error": "Lecture impossible : %s" % e}
-        self.cur = {"path": path, "data": data, "name": os.path.basename(path), "size": len(data)}
-        self.result = None; self.result_stage = None
-        # détection par contenu
-        bns = ids_in_bytes(data)
-        det_brand = det_ecu = None
-        for bn in bns:
-            if bn in self.bosch_map:
-                det_brand, det_ecu, _ = self.bosch_map[bn][0]
-                break
-        # statut stock / déjà modifié : on compare au fichier Original de la base du même groupe
-        origine = self._origine_status(det_brand, det_ecu, data)
-        return {
-            "name": self.cur["name"], "size": len(data),
-            "checksum": "%08X" % (zlib.crc32(data) & 0xFFFFFFFF),
-            "chunks": (len(data) + CHUNK - 1) // CHUNK,
-            "brand": det_brand, "ecu": det_ecu,
-            "ids": sorted(bns)[:4],
-            "origine": origine,   # "stock" | "modifie" | "inconnu"
-        }
+        data = read_full(path)
+        self.cur = {"path": path, "data": data, "name": os.path.basename(path), "size": len(data),
+                    "sha": hashlib.sha1(data).hexdigest(), "ids": ids_in_bytes(data)}
+        self.cur_match = None
+        self.result, self.result_stage = None, None
+        return {"name": self.cur["name"], "size": len(data),
+                "checksum": "%08X" % (zlib.crc32(data) & 0xFFFFFFFF),
+                "chunks": (len(data) + CHUNK - 1) // CHUNK}
 
-    def _origine_status(self, brand, ecu, data):
-        """Compare le fichier injecté au fichier Original de la base (même taille + identifiants)."""
-        if not brand or not ecu:
-            return "inconnu"
-        grp = self._match_group_data(brand, ecu, data)
-        if not grp or "Original" not in grp:
-            return "inconnu"
-        try:
-            with open(long_path(grp["Original"]), "rb") as f:
-                ori = f.read()
-        except Exception:
-            return "inconnu"
-        if len(ori) != len(data):
-            return "inconnu"
-        return "stock" if ori == data else "modifie"
+    def _pick_primary(self, hits):
+        """Parmi plusieurs groupes au contenu d'origine identique : le plus complet, puis l'ordre alphabétique."""
+        def key(h):
+            b, gk = h
+            g = self.groups[b][gk]
+            return (-len(self._usable_stages(g)), sum(g[s][1] for s in self._usable_stages(g)), gk)
+        return sorted(set(hits), key=key)[0]
 
-    def _match_group_data(self, brand, ecu, data):
-        size = len(data); bns = ids_in_bytes(data)
-        groups = self.index.get(brand, {}).get(ecu, {})
-        best = None; best_score = -1
-        for gk, stages in groups.items():
-            if "Original" not in stages: continue
-            try:
-                if os.path.getsize(long_path(stages["Original"])) != size: continue
-            except OSError:
-                continue
-            nids = ids_in_name(os.path.basename(stages["Original"]))
-            score = len(bns & nids)
-            if score > best_score:
-                best_score, best = score, stages
-        return best
-
-    # ---------- génération ----------
-    def _find_group(self, brand, ecu):
-        """Trouve le groupe de la base correspondant au fichier injecté."""
-        if not self.cur: return None
-        data = self.cur["data"]; size = len(data)
-        bns = ids_in_bytes(data)
-        groups = self.index.get(brand, {}).get(ecu, {})
-        cand = []
-        for gk, stages in groups.items():
-            if "Original" not in stages: continue
-            try: osize = os.path.getsize(long_path(stages["Original"]))
-            except OSError: continue
-            if osize != size: continue
-            nids = ids_in_name(os.path.basename(stages["Original"]))
-            score = len(bns & nids)
-            cand.append((score, gk, stages))
-        if not cand: return None
-        cand.sort(reverse=True)
-        return cand[0][2]
+    def _result(self, brand, gk, status, how, alt=0, stage_of_file=None):
+        g = self.groups[brand][gk]
+        m = {"brand": brand, "gkey": gk, "ecu": self.labels.get(brand, {}).get(gk) or label_from_name(gk),
+             "status": status, "how": how, "alt": alt, "file_stage": stage_of_file,
+             "stages": [] if status == "stage" else self._usable_stages(g),
+             "ref": os.path.basename(g["Original"][0])}
+        self.cur_match = m
+        return m
 
     @safe
+    def identify(self):
+        """Identifie le fichier injecté dans la base. Peut demander l'analyse d'une marque d'abord."""
+        if not self.cur:
+            return {"error": "Aucun fichier importé."}
+        sha, size, ids = self.cur["sha"], self.cur["size"], self.cur["ids"]
+        # 1) contenu identique à un fichier de la base
+        hits = self.sha_idx.get(sha, [])
+        oh = [(b, gk) for b, gk, st in hits if st == "Original"]
+        if oh:
+            b, gk = self._pick_primary(oh)
+            return self._result(b, gk, "stock", "exact", alt=len(set(oh)) - 1)
+        sh = [(b, gk, st) for b, gk, st in hits if st in REAL_STAGES]
+        if sh:
+            b, gk, st = sh[0]
+            return self._result(b, gk, "stage", "exact", stage_of_file=st)
+        # 2) mêmes numéros (Bosch / logiciel / Siemens) et même taille, dans les marques déjà analysées
+        best, score = None, 0
+        for b in self.ready:
+            for gk, g in self.groups.get(b, {}).items():
+                st = self._usable_stages(g)
+                if not st or g["Original"][2] != size:
+                    continue
+                c = self.cache.get(g["Original"][0], {})
+                sc = len(ids & set(c.get("ids", []))) * 2 + len(ids & ids_in_name(gk))
+                if sc > score:
+                    best, score = (b, gk), sc
+        if best:
+            return self._result(best[0], best[1], "variante", "numeros")
+        # 3) marque probable d'après les noms de la base -> l'analyser d'abord
+        if ids:
+            for b, gs in self.groups.items():
+                if b in self.ready:
+                    continue
+                for gk, g in gs.items():
+                    if "Original" in g and g["Original"][2] == size and ids & ids_in_name(os.path.basename(g["Original"][0])):
+                        return {"index_needed": b}
+        return {"status": "inconnu", "stages": []}
+
+    @safe
+    def match(self, brand, ecu):
+        """Choix manuel marque + calculateur : on cherche le groupe correspondant au fichier injecté."""
+        if not self.cur or brand not in self.ready:
+            return {"stages": []}
+        size, ids, sha = self.cur["size"], self.cur["ids"], self.cur["sha"]
+        cands = []
+        for gk, g in self.groups.get(brand, {}).items():
+            if self.labels.get(brand, {}).get(gk) != ecu or not self._usable_stages(g) or g["Original"][2] != size:
+                continue
+            c = self.cache.get(g["Original"][0], {})
+            exact = 1 if c.get("sha") == sha else 0
+            sc = len(ids & set(c.get("ids", []))) * 2 + len(ids & ids_in_name(gk))
+            cands.append((exact, sc, gk))
+        if not cands:
+            self.cur_match = None
+            return {"stages": [], "status": "inconnu"}
+        cands.sort(key=lambda x: (-x[0], -x[1], x[2]))
+        exact, sc, gk = cands[0]
+        if not exact and sc == 0 and len(cands) > 1:
+            self.cur_match = None
+            return {"stages": [], "status": "ambigu", "n": len(cands)}
+        return self._result(brand, gk, "stock" if exact else "variante", "manuel")
+
+    # ---------- génération ----------
+    @safe
     def generate(self, brand, ecu, stage):
-        if not self.cur: return {"error": "Aucun fichier injecté."}
-        if stage not in REAL_STAGES: return {"error": "Stage invalide."}
-        grp = self._find_group(brand, ecu)
-        if not grp: return {"error": "Calculateur introuvable dans la base pour ce fichier (taille/identifiants)."}
-        if "Original" not in grp or stage not in grp:
-            return {"error": "Pas de %s disponible pour ce calculateur dans la base." % stage}
-        try:
-            with open(long_path(grp["Original"]), "rb") as f: base_ori = f.read()
-            with open(long_path(grp[stage]), "rb") as f: base_stg = f.read()
-        except Exception as e:
-            return {"error": "Lecture base impossible : %s" % e}
+        if not self.cur:
+            return {"error": "Aucun fichier injecté."}
+        if stage not in REAL_STAGES:
+            return {"error": "Stage invalide."}
+        m = self.cur_match
+        if not m or m["brand"] != brand:
+            m = self.match(brand, ecu) if brand in self.ready else None
+            if not m or not m.get("gkey"):
+                return {"error": "Calculateur non trouvé dans la base pour ce fichier (marque / modèle / taille / numéros)."}
+        if m.get("status") == "stage":
+            return {"error": "SÉCURITÉ : ce fichier est déjà un %s de la base. Opération bloquée (pas d'empilage)." % m.get("file_stage")}
+        g = self.groups[m["brand"]][m["gkey"]]
+        if stage not in self._usable_stages(g):
+            return {"error": "Pas de %s dans la base pour ce calculateur." % stage}
+        base_ori = read_full(g["Original"][0])
+        base_stg = read_full(g[stage][0])
         inj = bytearray(self.cur["data"])
         if len(base_ori) != len(base_stg) or len(base_ori) != len(inj):
             return {"error": "Tailles incohérentes entre la base et le fichier injecté."}
-        # delta original -> stage
-        delta = [i for i in range(len(base_ori)) if base_ori[i] != base_stg[i]]
+        delta = []
+        for a in range(0, len(base_ori), 4096):
+            if base_ori[a:a + 4096] != base_stg[a:a + 4096]:
+                delta.extend(i for i in range(a, min(a + 4096, len(base_ori))) if base_ori[i] != base_stg[i])
         if not delta:
             return {"error": "Aucune différence entre l'original et le %s dans la base." % stage}
-        # vérification de sécurité : aux offsets modifiés, l'injecté doit = l'original de base
-        mism = [i for i in delta if inj[i] != base_ori[i]]
+        pct = len(delta) * 100.0 / len(base_ori)
+        if pct > 25:
+            return {"error": "Le %s de la base modifie %.0f %% du fichier : ce n'est probablement pas le même logiciel. Opération refusée." % (stage, pct)}
+        mism = sum(1 for i in delta if inj[i] != base_ori[i])
         if mism:
-            return {"error": "SÉCURITÉ : le fichier injecté diffère de l'original de la base sur %d octet(s) de la zone de modification → fichier déjà modifié ou mauvais soft. Opération bloquée." % len(mism)}
-        # application au fichier injecté
+            return {"error": "SÉCURITÉ : le fichier injecté diffère de l'original de la base sur %d octet(s) de la zone modifiée → fichier déjà modifié ou autre logiciel. Opération bloquée." % mism}
         for i in delta:
             inj[i] = base_stg[i]
-        # checksum
-        identical_stock = (bytes(self.cur["data"]) == base_ori)
+        identical_stock = (self.cur["sha"] == self.cache.get(g["Original"][0], {}).get("sha")) or bytes(self.cur["data"]) == base_ori
         if identical_stock:
-            cks = {"ok": True, "txt": "OK — checksum conservé (fichier conforme au stock de la base)"}
+            cks = {"ok": True, "txt": "checksum conservé (fichier identique à l'original de la base)"}
         else:
-            cks = {"ok": False, "txt": "À corriger par l'outil de flash (fichier variante — recalcul checksum non encore activé pour cette famille)"}
+            cks = {"ok": False, "txt": "fichier différent de l'original de la base (VIN/immo…) : checksum à vérifier avant écriture"}
         self.result = bytes(inj)
         self.result_stage = stage
-        rows = []   # l'interface lit le fichier complet par blocs (read_chunk)
-        return {
-            "ok": True, "stage": stage, "changed": len(delta),
-            "pct": round(len(delta) * 100.0 / len(base_ori), 3),
-            "checksum": cks, "rows": rows, "chunks": (len(self.result) + CHUNK - 1) // CHUNK,
-            "modified_sha": hashlib.sha256(self.result).hexdigest()[:12].upper(),
-            "modified_crc": "%08X" % (zlib.crc32(self.result) & 0xFFFFFFFF),
-        }
-
-    def _diff_rows(self, ori, mod, delta, max_rows=220):
-        lines = sorted(set((i // 16) * 16 for i in delta))[:max_rows]
-        dset = set(delta)
-        out = []
-        for base_off in lines:
-            o = ori[base_off:base_off + 16]
-            m = mod[base_off:base_off + 16]
-            cells = []
-            for k in range(len(o)):
-                cells.append({"o": "%02X" % o[k], "m": "%02X" % m[k], "chg": (base_off + k) in dset})
-            out.append({"addr": "0x%06X" % base_off, "cells": cells})
-        return out
+        return {"ok": True, "stage": stage, "changed": len(delta), "pct": round(pct, 3), "checksum": cks,
+                "rows": [], "chunks": (len(self.result) + CHUNK - 1) // CHUNK,
+                "modified_crc": "%08X" % (zlib.crc32(self.result) & 0xFFFFFFFF),
+                "ref": os.path.basename(g[stage][0])}
 
     @safe
     def read_chunk(self, kind, i):
@@ -303,12 +500,11 @@ class Api:
             return {"error": "Rien à sauvegarder : générez d'abord la cartographie."}
         src_dir = os.path.dirname(self.cur["path"])
         default = "%s_HEXANIVO_%s.bin" % (os.path.splitext(self.cur["name"])[0][:80], self.result_stage or "modifie")
-        fallback = False
-        path = None
+        fallback, path = False, None
         try:
             r = webview.windows[0].create_file_dialog(_dlg("save"), directory=src_dir, save_filename=default)
             if not r:
-                return None                      # annulé par l'utilisateur
+                return None
             path = r if isinstance(r, str) else r[0]
         except Exception as e:
             _log("Fenêtre d'enregistrement indisponible : %s\n%s" % (e, traceback.format_exc()))
@@ -328,55 +524,102 @@ class Api:
         _log("Sauvegarde %s (%d octets) vérifiée=%s" % (path, len(self.result), ok))
         return {"ok": ok, "path": path, "fallback": fallback}
 
-    def _preview_rows(self, data, n):
-        """Premières lignes du fichier pour l'affichage du tableau dès l'import (lecture seule)."""
-        out = []
-        for i in range(min(n, (len(data) + 15) // 16)):
-            chunk = data[i * 16:(i + 1) * 16]
-            cells = [{"o": "%02X" % b, "m": "%02X" % b, "chg": False} for b in chunk]
-            out.append({"addr": "0x%06X" % (i * 16), "cells": cells})
-        return out
-
-    # ---------- fenêtre (sans barre Windows) ----------
-    def win_min(self):
-        try: webview.windows[0].minimize()
-        except Exception: pass
-
-    def win_max(self):
-        w = webview.windows[0]
-        try:
-            if getattr(self, "_maxed", True):
-                w.restore(); self._maxed = False
-            else:
-                if hasattr(w, "maximize"): w.maximize()
-                else: w.toggle_fullscreen()
-                self._maxed = True
-        except Exception:
-            pass
-
-    def win_close(self):
-        try: webview.windows[0].destroy()
-        except Exception: pass
-
     # ---------- logos ----------
     def get_logo(self, brand):
-        folder = os.path.join(os.path.dirname(os.path.abspath(CONFIG)), "logos")
-        try:
-            folder2 = os.path.join(os.getcwd(), "logos")
-        except Exception:
-            folder2 = folder
-        for fol in (folder2, folder):
+        if not brand:
+            return None
+        e = LOGOS_EMBED.get(brand.lower())
+        if e:
+            return e
+        for fol in (os.path.join(_exe_dir(), "logos"), os.path.join(HOME, "HEXANIVO_logos"), os.path.join(os.getcwd(), "logos")):
             for ext in (".png", ".jpg", ".jpeg", ".webp", ".svg"):
                 p = os.path.join(fol, brand + ext)
                 if os.path.isfile(p):
                     try:
                         with open(p, "rb") as f:
-                            mime = "svg+xml" if ext == ".svg" else ext.strip(".")
+                            mime = "svg+xml" if ext == ".svg" else ("jpeg" if ext == ".jpg" else ext.strip("."))
                             return "data:image/%s;base64,%s" % (mime, base64.b64encode(f.read()).decode())
                     except Exception:
                         pass
         return None
 
+    # ---------- fenêtre (sans barre Windows) ----------
+    def _hwnd(self):
+        if os.name != "nt":
+            return 0
+        import ctypes
+        try:
+            return int(webview.windows[0].native.Handle.ToInt64())
+        except Exception:
+            u = ctypes.windll.user32
+            u.FindWindowW.restype = ctypes.c_void_p
+            return u.FindWindowW(None, "HEXANIVO") or 0
+
+    def _work_area(self, hwnd):
+        import ctypes
+        from ctypes import wintypes
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+        u = ctypes.windll.user32
+        u.MonitorFromWindow.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+        u.MonitorFromWindow.restype = ctypes.c_void_p
+        u.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(MONITORINFO)]
+        mi = MONITORINFO(); mi.cbSize = ctypes.sizeof(MONITORINFO)
+        u.GetMonitorInfoW(u.MonitorFromWindow(hwnd, 2), ctypes.byref(mi))
+        return mi.rcWork
+
+    def _place(self, full):
+        """full=True : occupe tout l'écran (hors barre des tâches). False : fenêtre centrée 1360x860."""
+        if os.name != "nt":
+            return False
+        import ctypes
+        hwnd = self._hwnd()
+        if not hwnd:
+            return False
+        r = self._work_area(hwnd)
+        W, H = r.right - r.left, r.bottom - r.top
+        if full:
+            x, y, w, h = r.left, r.top, W, H
+        else:
+            w, h = min(1360, W), min(860, H)
+            x, y = r.left + (W - w) // 2, r.top + (H - h) // 2
+        u = ctypes.windll.user32
+        u.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+        u.SetWindowPos(hwnd, None, x, y, w, h, 0x0004 | 0x0020 | 0x0040)   # NOZORDER | FRAMECHANGED | SHOWWINDOW
+        self._maxed = full
+        return True
+
+    def fill_screen(self):
+        try:
+            if not self._place(True):
+                w = webview.windows[0]
+                if hasattr(w, "maximize"): w.maximize()
+                self._maxed = True
+        except Exception as e:
+            _log("plein écran : %s" % e)
+
+    def win_min(self):
+        try: webview.windows[0].minimize()
+        except Exception: pass
+
+    def win_max(self):
+        try:
+            if not self._place(not self._maxed):
+                w = webview.windows[0]
+                if self._maxed: w.restore()
+                elif hasattr(w, "maximize"): w.maximize()
+                self._maxed = not self._maxed
+        except Exception as e:
+            _log("agrandir : %s" % e)
+
+    def win_full(self):
+        """F11 : plein écran total (masque aussi la barre des tâches)."""
+        try: webview.windows[0].toggle_fullscreen()
+        except Exception as e: _log("F11 : %s" % e)
+
+    def win_close(self):
+        try: webview.windows[0].destroy()
+        except Exception: pass
 
 HTML = r"""<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><title>HEXANIVO</title>
 <style>
@@ -418,6 +661,8 @@ body{font-family:"SS3",sans-serif;color:#fff;-webkit-font-smoothing:antialiased;
 #b_s3{top:494px;height:64px;border-color:#f0605a;background:linear-gradient(90deg,#371415 0%,#291617 40%,#211516 100%);
   box-shadow:0 0 10px rgba(240,80,80,.30),inset 0 0 16px rgba(240,80,80,.10)}
 .stg:hover{filter:brightness(1.1)}
+.stg.off{filter:grayscale(1) brightness(.55);opacity:.55;cursor:not-allowed;box-shadow:none!important}
+.stg.off:hover{filter:grayscale(1) brightness(.55)}
 .hdiv{position:absolute;height:1px;background:#3a4042}
 /* hex table */
 #tbl{position:absolute;left:330px;top:195px;width:1017px;height:317px;border-radius:8px;background:#0f1415;border:1px solid #232a2c;overflow:hidden}
@@ -474,14 +719,14 @@ body{font-family:"SS3",sans-serif;color:#fff;-webkit-font-smoothing:antialiased;
       <filter id="glow" x="-5%" y="-50%" width="110%" height="200%"><feGaussianBlur stdDeviation="2.6" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
       <linearGradient id="gband" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity=".028"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></linearGradient>
     </defs>
-    <path d="M-300,786 C-120,795 -20,806 66,820 C150,834 230,852 300,870 C380,890 450,906 520,920 L520,941 L-300,941 Z" fill="url(#gband)"/>
-    <path d="M1150,925 C1240,895 1330,866 1422,843 C1520,818 1600,797 1662,785 C1760,770 1880,760 2000,754 L2000,941 L1150,941 Z" fill="url(#gband)"/>
-    <g filter="url(#glow)" fill="none" stroke-width="2.2" stroke-linecap="round">
-      <path d="M-300,786 C-120,795 -20,806 66,820 C150,834 230,852 300,870 C380,890 450,906 520,920" stroke="url(#gtl)"/>
-      <path d="M30,846 C90,851 150,857 210,868 C260,877 310,888 360,898" stroke="url(#gol)"/>
-      <path d="M1150,925 C1240,895 1330,866 1422,843 C1520,818 1600,797 1662,785 C1760,770 1880,760 2000,754" stroke="url(#gtr)"/>
-      <path d="M1360,898 C1400,888 1430,880 1452,874 C1500,862 1540,852 1572,848 C1620,840 1660,834 1700,830 C1800,820 1900,815 2000,812" stroke="url(#gor)"/>
-    </g>
+    <g id="swL"><path d="M-300,786 C-120,795 -20,806 66,820 C150,834 230,852 300,870 C380,890 450,906 520,920 L520,941 L-300,941 Z" fill="url(#gband)"/>
+      <g filter="url(#glow)" fill="none" stroke-width="2.2" stroke-linecap="round">
+        <path d="M-300,786 C-120,795 -20,806 66,820 C150,834 230,852 300,870 C380,890 450,906 520,920" stroke="url(#gtl)"/>
+        <path d="M30,846 C90,851 150,857 210,868 C260,877 310,888 360,898" stroke="url(#gol)"/></g></g>
+    <g id="swR"><path d="M1150,925 C1240,895 1330,866 1422,843 C1520,818 1600,797 1662,785 C1760,770 1880,760 2000,754 L2000,941 L1150,941 Z" fill="url(#gband)"/>
+      <g filter="url(#glow)" fill="none" stroke-width="2.2" stroke-linecap="round">
+        <path d="M1150,925 C1240,895 1330,866 1422,843 C1520,818 1600,797 1662,785 C1760,770 1880,760 2000,754" stroke="url(#gtr)"/>
+        <path d="M1360,898 C1400,888 1430,880 1452,874 C1500,862 1540,852 1572,848 C1620,840 1660,834 1700,830 C1800,820 1900,815 2000,812" stroke="url(#gor)"/></g></g>
   </svg>
   <div id="drag" class="pywebview-drag-region"></div>
   <!-- header -->
@@ -512,8 +757,8 @@ body{font-family:"SS3",sans-serif;color:#fff;-webkit-font-smoothing:antialiased;
   <div id="b_s1" class="stg" onclick="pick(1)"></div>
   <div id="b_s2" class="stg" onclick="pick(2)"></div>
   <div id="b_s3" class="stg" onclick="pick(3)"></div>
-  <div class="hdiv" style="left:25px;top:658px;width:264px"></div>
-  <div class="btnm" style="left:22px;top:682px;width:270px;height:74px" onclick="saveFile()"></div>
+  <div class="hdiv zLB" style="left:25px;top:658px;width:264px"></div>
+  <div class="btnm zLB" style="left:22px;top:682px;width:270px;height:74px" onclick="saveFile()"></div>
   <!-- center -->
   <div id="pillbox" onclick="pillClick()"></div>
   <div id="tbl">
@@ -522,19 +767,19 @@ body{font-family:"SS3",sans-serif;color:#fff;-webkit-font-smoothing:antialiased;
     <div id="sepA"></div><div id="sepB"></div><div id="sepBglow"></div>
     <canvas id="mm" width="12" height="526" style="display:none"></canvas><div id="mmT" style="display:none"></div>
   </div>
-  <div class="hdiv" style="left:340px;top:584px;width:995px"></div>
-  <div id="vdiv"></div>
-  <div id="barT"></div><div id="barF"></div>
+  <div id="jdiv" class="hdiv zJ" style="left:340px;top:584px;width:995px"></div>
+  <div id="vdiv" class="zJ"></div>
+  <div id="barT" class="zJ"></div><div id="barF" class="zJ"></div>
   <!-- right -->
-  <div class="hdiv" style="left:1385px;top:195px;width:260px"></div>
-  <div class="hdiv" style="left:1385px;top:279px;width:260px"></div>
-  <div class="hdiv" style="left:1385px;top:351px;width:260px"></div>
-  <div class="hdiv" style="left:1385px;top:424px;width:260px"></div>
-  <div class="hdiv" style="left:1385px;top:525px;width:260px"></div>
-  <div class="btnm" style="left:1382px;top:559px;width:269px;height:82px" onclick="cksInfo()"></div>
+  <div class="hdiv zR" style="left:1385px;top:195px;width:260px"></div>
+  <div class="hdiv zR" style="left:1385px;top:279px;width:260px"></div>
+  <div class="hdiv zR" style="left:1385px;top:351px;width:260px"></div>
+  <div class="hdiv zR" style="left:1385px;top:424px;width:260px"></div>
+  <div class="hdiv zR" style="left:1385px;top:525px;width:260px"></div>
+  <div class="btnm zR" style="left:1382px;top:559px;width:269px;height:82px" onclick="cksInfo()"></div>
   <!-- generate -->
-  <div id="genglow"></div>
-  <div id="gen" onclick="generate()"></div>
+  <div id="genglow" class="zG"></div>
+  <div id="gen" class="zG" onclick="generate()"></div>
 
   <!-- ICONS (coordonnées maquette) -->
   <svg id="icons" viewBox="0 0 1672 941">
@@ -550,7 +795,7 @@ body{font-family:"SS3",sans-serif;color:#fff;-webkit-font-smoothing:antialiased;
       <filter id="ig" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="1.4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
     </defs>
     <!-- header diagonal -->
-    <path d="M1470,0 L1377,101" stroke="#2c3335" stroke-width="1.2"/>
+    <path id="hdiag" d="M1470,0 L1377,101" stroke="#2c3335" stroke-width="1.2"/>
     <!-- logo slashes -->
     <g filter="url(#ig)"><polygon points="85,25.5 98,25.5 67.5,65 54,65" fill="url(#gS1)"/><polygon points="107,25.5 120,25.5 89,64.5 76,64.5" fill="url(#gS2)"/></g>
     <!-- dropdown chevrons -->
@@ -570,16 +815,16 @@ body{font-family:"SS3",sans-serif;color:#fff;-webkit-font-smoothing:antialiased;
     <path d="M82.6,198.8 L92.2,210.3 H86.1 V221.2 H79.1 V210.3 H73 Z" fill="url(#gArr)"/>
     <!-- gauges -->
     <g id="gauges" fill="none" stroke-linecap="round">
-      <g transform="translate(0,362)"><path d="M51.6,24.6 A21.2,21.2 0 1 1 93.4,24.6" stroke="url(#gG1)" stroke-width="3.6"/><path d="M58.5,9.6 l2.2,2 M65.6,4.6 l1,2.7 M86.5,9.6 l-2.2,2 M79.4,4.6 l-1,2.7" stroke="#7cf96a" stroke-width="1.6" opacity=".85"/><path d="M72.5,22.6 L83.6,10.6" stroke="#5bea58" stroke-width="3.2"/><circle cx="72.5" cy="22.6" r="2.9" fill="#5bea58"/></g>
-      <g transform="translate(0,438)"><path d="M51.6,24.6 A21.2,21.2 0 1 1 93.4,24.6" stroke="url(#gG2)" stroke-width="3.6"/><path d="M58.5,9.6 l2.2,2 M65.6,4.6 l1,2.7 M86.5,9.6 l-2.2,2 M79.4,4.6 l-1,2.7" stroke="#ff9a40" stroke-width="1.6" opacity=".85"/><path d="M72.5,22.6 L83.6,10.6" stroke="#ff8424" stroke-width="3.2"/><circle cx="72.5" cy="22.6" r="2.9" fill="#ff8424"/></g>
-      <g transform="translate(0,512.5)"><path d="M51.6,24.6 A21.2,21.2 0 1 1 93.4,24.6" stroke="url(#gG3)" stroke-width="3.6"/><path d="M58.5,9.6 l2.2,2 M65.6,4.6 l1,2.7 M86.5,9.6 l-2.2,2 M79.4,4.6 l-1,2.7" stroke="#ff5050" stroke-width="1.6" opacity=".85"/><path d="M72.5,22.6 L83.6,10.6" stroke="#ff3036" stroke-width="3.2"/><circle cx="72.5" cy="22.6" r="2.9" fill="#ff3036"/></g>
+      <g id="ga1" transform="translate(0,362)"><path d="M51.6,24.6 A21.2,21.2 0 1 1 93.4,24.6" stroke="url(#gG1)" stroke-width="3.6"/><path d="M58.5,9.6 l2.2,2 M65.6,4.6 l1,2.7 M86.5,9.6 l-2.2,2 M79.4,4.6 l-1,2.7" stroke="#7cf96a" stroke-width="1.6" opacity=".85"/><path d="M72.5,22.6 L83.6,10.6" stroke="#5bea58" stroke-width="3.2"/><circle cx="72.5" cy="22.6" r="2.9" fill="#5bea58"/></g>
+      <g id="ga2" transform="translate(0,438)"><path d="M51.6,24.6 A21.2,21.2 0 1 1 93.4,24.6" stroke="url(#gG2)" stroke-width="3.6"/><path d="M58.5,9.6 l2.2,2 M65.6,4.6 l1,2.7 M86.5,9.6 l-2.2,2 M79.4,4.6 l-1,2.7" stroke="#ff9a40" stroke-width="1.6" opacity=".85"/><path d="M72.5,22.6 L83.6,10.6" stroke="#ff8424" stroke-width="3.2"/><circle cx="72.5" cy="22.6" r="2.9" fill="#ff8424"/></g>
+      <g id="ga3" transform="translate(0,512.5)"><path d="M51.6,24.6 A21.2,21.2 0 1 1 93.4,24.6" stroke="url(#gG3)" stroke-width="3.6"/><path d="M58.5,9.6 l2.2,2 M65.6,4.6 l1,2.7 M86.5,9.6 l-2.2,2 M79.4,4.6 l-1,2.7" stroke="#ff5050" stroke-width="1.6" opacity=".85"/><path d="M72.5,22.6 L83.6,10.6" stroke="#ff3036" stroke-width="3.2"/><circle cx="72.5" cy="22.6" r="2.9" fill="#ff3036"/></g>
     </g>
     <!-- stage checks -->
     <g id="chk1" class="chk on"><circle cx="266" cy="375.5" r="13.7" fill="url(#gChk)"/><path d="M259.6,375.6 L264.2,380.2 L272.6,371.2" fill="none" stroke="#0a2610" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></g>
     <g id="chk2" class="chk"><circle cx="266" cy="451" r="13.7" fill="url(#gChk)"/><path d="M259.6,451.1 L264.2,455.7 L272.6,446.7" fill="none" stroke="#0a2610" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></g>
     <g id="chk3" class="chk"><circle cx="266" cy="526" r="13.7" fill="url(#gChk)"/><path d="M259.6,526.1 L264.2,530.7 L272.6,521.7" fill="none" stroke="#0a2610" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></g>
     <!-- floppy -->
-    <g fill="none" stroke="#f4f6f6" stroke-width="2.6" stroke-linejoin="round">
+    <g id="gLB" fill="none" stroke="#f4f6f6" stroke-width="2.6" stroke-linejoin="round">
       <path d="M53,702.3 H77.2 L83.7,708.8 V734 Q83.7,736.7 81,736.7 H53 Q50.3,736.7 50.3,734 V705 Q50.3,702.3 53,702.3 Z"/>
       <path d="M57.6,702.3 V710.6 Q57.6,712 59,712 H72.6 Q74,712 74,710.6 V702.3"/>
       <path d="M69.4,705.2 V708.6" stroke-width="2.2"/>
@@ -589,12 +834,12 @@ body{font-family:"SS3",sans-serif;color:#fff;-webkit-font-smoothing:antialiased;
     <g filter="url(#ig)"><polygon points="367,135.6 389.6,148.2 389.6,169.8 367,182.4 344.4,169.8 344.4,148.2" fill="rgba(46,233,154,.06)" stroke="#2ee99a" stroke-width="2.6" stroke-linejoin="round"/>
       <text x="367.2" y="165.2" text-anchor="middle" font-family="SS3" font-weight="700" font-size="17.5" fill="#35eca2">HEX</text></g>
     <!-- pill icon -->
-    <g id="pillIcon">
+    <g id="gP">
       <g id="pi_run"><circle cx="1130.6" cy="158.2" r="9.9" fill="none" stroke="#1d5a40" stroke-width="3.2"/><circle cx="1130.6" cy="158.2" r="9.9" fill="none" stroke="#3be596" stroke-width="3.2" stroke-dasharray="46.6 15.6" stroke-linecap="round" transform="rotate(-30 1130.6 158.2)"><animateTransform attributeName="transform" type="rotate" from="-30 1130.6 158.2" to="330 1130.6 158.2" dur="1.1s" repeatCount="indefinite"/></circle></g>
       <g id="pi_done" style="display:none"><circle cx="1130.6" cy="158.2" r="10.6" fill="#2fd17e"/><path d="M1125.4,158.3 L1129.2,162 L1136,154.8" fill="none" stroke="#0a2a17" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></g>
       <g id="pi_idle" style="display:none"><circle cx="1130.6" cy="158.2" r="9.9" fill="none" stroke="#3a8a69" stroke-width="3"/></g>
     </g>
-    <!-- journal doc -->
+    <g id="gJ"><!-- journal doc -->
     <g fill="none" stroke="#2eebb0" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round">
       <path d="M355.2,553.4 H368.6 L375,559.8 V577.2 Q375,578.6 373.6,578.6 H355.2 Q353.8,578.6 353.8,577.2 V554.8 Q353.8,553.4 355.2,553.4 Z"/>
       <path d="M368.6,553.4 V558.4 Q368.6,559.8 370,559.8 H375"/><path d="M358,567.2 H370.6 M358,572.4 H370.6"/>
@@ -603,8 +848,8 @@ body{font-family:"SS3",sans-serif;color:#fff;-webkit-font-smoothing:antialiased;
     <g id="si1" class="st done" transform="translate(367.5,605)"></g>
     <g id="si2" class="st done" transform="translate(367.5,637.6)"></g>
     <g id="si3" class="st run" transform="translate(368,671.5)"></g>
-    <g id="si4" class="st pend" transform="translate(367.5,703.6)"></g>
-    <!-- info icon -->
+    <g id="si4" class="st pend" transform="translate(367.5,703.6)"></g></g>
+    <g id="gR"><!-- info icon -->
     <g fill="none" stroke="#f4701f"><circle cx="1405" cy="161" r="15.6" stroke-width="2.8"/></g>
     <circle cx="1405" cy="153.4" r="2.3" fill="#f4701f"/><rect x="1403.4" y="158.3" width="3.2" height="11.2" rx="1.3" fill="#f4701f"/>
     <!-- right icons -->
@@ -622,9 +867,10 @@ body{font-family:"SS3",sans-serif;color:#fff;-webkit-font-smoothing:antialiased;
       <rect x="1409.2" y="585.7" width="29.6" height="29.6" rx="3.2"/>
       <path d="M1416,578.6 V585.7 M1424,578.6 V585.7 M1432,578.6 V585.7 M1416,615.3 V622.4 M1424,615.3 V622.4 M1432,615.3 V622.4 M1401.8,593 H1409.2 M1401.8,600.5 H1409.2 M1401.8,608 H1409.2 M1438.8,593 H1446.2 M1438.8,600.5 H1446.2 M1438.8,608 H1446.2"/>
     </g>
-    <!-- gear -->
+    </g><!-- gear -->
+    <g id="gG">
     <g fill="none" stroke="#fd8123" stroke-width="2.6" stroke-linejoin="round" id="gearIcon"></g>
-    <circle cx="600.5" cy="816.5" r="5.4" fill="none" stroke="#fd8123" stroke-width="2.6"/>
+    <circle cx="600.5" cy="816.5" r="5.4" fill="none" stroke="#fd8123" stroke-width="2.6"/></g>
   </svg>
   <!-- step icon templates are filled by JS -->
   <div id="t_lab1" class="t" style="left:504.0px;top:11.9px;font-size:20.1px;font-weight:400;color:#e9ebeb;">Marque du véhicule</div>
@@ -670,10 +916,12 @@ const $=id=>document.getElementById(id);
 let api=null, mode=null, stage=1, imported=false, generated=false, brands=[], busy=false;
 const ROW_DY=-3.0, ORI_DX=0.0, MOD_DX=-1.0;
 /* ---------- mise à l'échelle : canevas 1672x941 identique à la maquette ---------- */
+const LAY={dx:0,dy:0,pct:0};
 function fit(){
-  const W=innerWidth,H=innerHeight,s=Math.min(W/1672,H/941),band=(W-1672*s)/2;
-  const cv=$('cv'); cv.style.zoom=s; cv.style.left=(band/s)+'px';
-  $('winctl').style.left=(1505+band/s)+'px';
+  const W=innerWidth,H=innerHeight,s=Math.min(W/1672,H/941);
+  LAY.dx=Math.max(0,W/s-1672); LAY.dy=Math.max(0,H/s-941);
+  const cv=$('cv'); cv.style.zoom=s; cv.style.left='0px'; cv.style.width=(1672+LAY.dx)+'px'; cv.style.height=(941+LAY.dy)+'px';
+  if(LAY.ready) applyLayout();
 }
 addEventListener('resize',fit); fit();
 /* ---------- icônes générées ---------- */
@@ -695,7 +943,7 @@ addEventListener('resize',fit); fit();
 function toast(t){const e=$('toast');e.textContent=t;e.classList.add('show');clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove('show'),3600);}
 function setStep(i,s){const e=$('si'+i);e.classList.remove('done','run','pend');e.classList.add(s);
   const t=$('t_st'+i); t.style.color=(s==='run')?'#2bd283':'#fff'; t.style.fontWeight=(s==='run')?600:400; t.style.fontSize=(s==='run')?'20.5px':'19.4px';}
-function setBar(p){$('barF').style.width=(450*p/100)+'px';$('barF').style.display=p>0?'block':'none';$('t_pct').textContent=Math.round(p)+' %';}
+function setBar(p){LAY.pct=p;$('barF').style.width=((450+LAY.dx)*p/100)+'px';$('barF').style.display=p>0?'block':'none';$('t_pct').textContent=Math.round(p)+' %';}
 function setPill(st){ const run=(st==='run'||st==='load');
   $('pi_run').style.display=run?'':'none'; $('pi_done').style.display=st==='done'?'':'none'; $('pi_idle').style.display=(st==='idle'||st==='ready')?'':'none';
   $('t_pill').textContent={run:'Modification en cours...',load:'Lecture du fichier...',done:'Modification terminée',ready:'Prêt à générer',idle:'En attente...'}[st];
@@ -705,17 +953,18 @@ function setStat(txt,kind){const e=$('t_ok');e.textContent=txt;e.style.color={ok
 function midTrunc(s,n){return s.length<=n?s:s.slice(0,n-10)+'..'+s.slice(-8);}
 function fmtSize(n){return n>=1048576?(n/1048576).toFixed(2)+' Mo':(n/1024).toFixed(0)+' Ko';}
 /* ---------- visionneuse hexadécimale : fichier complet, défilement virtuel ---------- */
-const ORI_C=i=>150.5+25.63*i+ORI_DX, MOD_C=i=>595+26.4*i+MOD_DX;
-const RH=32.8, NV=10, VIS=8, MMH=263;
+const ORI_C=i=>341.5+LAY.dx/4+1.2+(i-7.5)*25.63*Math.min(1.25,(441+LAY.dx/2)/441)+ORI_DX;
+const MOD_C=i=>789+3*LAY.dx/4+4+(i-7.5)*26.4*Math.min(1.25,(452+LAY.dx/2)/452)+MOD_DX;
+const RH=32.8; let VIS=8, NV=10;
 const HX=Array.from({length:256},(_,i)=>i.toString(16).toUpperCase().padStart(2,'0'));
 const V={ori:null,mod:null,mask:null,base:0,n:0,len:0,pos:0,sel:-1,reveal:Infinity,dim:true,zones:[],zi:-1,scan:false,head:false,nchg:0};
-const pool=[];
+let pool=[], avail=null, curMatch=null;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-(function buildPool(){
-  const box=$('rows');
-  const sb=document.createElement('div'); sb.className='selbox'; sb.id='selbox'; sb.style.display='none'; box.appendChild(sb);
+function buildPool(){
+  const box=$('rows'); box.querySelectorAll('.row,.selbox').forEach(e=>e.remove()); pool=[];
+  const sb=document.createElement('div'); sb.className='selbox'; sb.id='selbox'; sb.style.display='none'; sb.style.width=(1013+LAY.dx)+'px'; box.appendChild(sb);
   for(let k=0;k<NV;k++){
-    const r=document.createElement('div'); r.className='row'; r.style.display='none';
+    const r=document.createElement('div'); r.className='row'; r.style.display='none'; r.style.width=(1015+LAY.dx)+'px';
     let h='<div class="ad"></div>';
     for(let j=0;j<16;j++) h+='<div class="b" style="left:'+(ORI_C(j)-13).toFixed(2)+'px"></div>';
     for(let j=0;j<16;j++) h+='<div class="bx" style="left:'+(MOD_C(j)-12.25).toFixed(2)+'px;top:'+(3.5-ROW_DY)+'px;display:none"></div>';
@@ -724,7 +973,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));
     const c=[...r.children];
     pool.push({el:r,ad:c[0],o:c.slice(1,17),bx:c.slice(17,33),m:c.slice(33,49)});
   }
-})();
+}
 function maxPos(){return Math.max(0,V.n-VIS);}
 function draw(){
   $('hint').style.display=V.n?'none':'block';
@@ -753,7 +1002,7 @@ function draw(){
   else sb.style.display='none';
   drawThumb();
 }
-/* barre de navigation à droite : position + emplacement des modifications */
+function MMH(){return 263+LAY.dy;}
 function drawMM(){
   const c=$('mm'),t=$('mmT'),show=V.n>VIS;
   c.style.display=t.style.display=show?'':'none'; if(!show) return;
@@ -764,7 +1013,7 @@ function drawMM(){
 }
 function drawThumb(){
   if(V.n<=VIS) return;
-  const h=Math.max(12,VIS/V.n*MMH), y=(V.pos/Math.max(1,maxPos()))*(MMH-h);
+  const h=Math.max(12,VIS/V.n*MMH()), y=(V.pos/Math.max(1,maxPos()))*(MMH()-h);
   const t=$('mmT'); t.style.height=h+'px'; t.style.top=(52+y)+'px';
 }
 function gotoPos(p,anim){
@@ -785,6 +1034,7 @@ $('tbl').addEventListener('wheel',e=>{ if(!V.n) return; e.preventDefault();
   addEventListener('mousemove',e=>{if(drag)at(e);}); addEventListener('mouseup',()=>drag=false);
 })();
 addEventListener('keydown',e=>{
+  if(e.key==='F11'){e.preventDefault(); const a=A(); if(a) try{a.win_full();}catch(err){} return;}
   if(!V.n||document.activeElement&&document.activeElement.tagName==='SELECT') return;
   const k=e.key, m={ArrowDown:1,ArrowUp:-1,PageDown:VIS,PageUp:-VIS};
   if(k in m){gotoPos(V.pos+m[k],false);e.preventDefault();}
@@ -838,62 +1088,146 @@ async function loadBuf(a,kind,chunks,len,b0,b1){
   return out;
 }
 function resetMod(){ V.mod=null;V.mask=null;V.zones=[];V.zi=-1;V.sel=-1;V.dim=true;V.nchg=0;stopScan();drawMM();draw(); }
-/* ---------- état de l'interface ---------- */
+/* ---------- mise en page : remplit tout l'écran (le canevas s'étire, rien n'est déformé) ---------- */
+function T(id,x,y){const e=$(id); if(e) e.style.translate=x+'px '+y+'px';}
+function applyLayout(){
+  const dx=LAY.dx, dy=LAY.dy;
+  $('winctl').style.left=(1505+dx)+'px'; $('hdiag').setAttribute('transform','translate('+dx+',0)');
+  $('pl').style.height=(648+dy)+'px';
+  document.querySelectorAll('.zLB').forEach(e=>e.style.translate='0px '+dy+'px');
+  T('t_sav1',0,dy); T('t_sav2',0,dy); $('gLB').setAttribute('transform','translate(0,'+dy+')');
+  $('ph').style.width=(1029+dx)+'px'; $('ph').style.height=(401+dy)+'px';
+  $('tbl').style.width=(1017+dx)+'px'; $('tbl').style.height=(317+dy)+'px'; $('rows').style.height=(267+dy)+'px';
+  $('pillbox').style.translate=dx+'px 0px'; T('t_pill',dx,0); $('gP').setAttribute('transform','translate('+dx+',0)');
+  $('sepB').style.left=(561.5+dx/2)+'px'; $('sepBglow').style.left=(558+dx/2)+'px';
+  const mm=$('mm'); mm.style.left=(1005+dx)+'px'; mm.style.height=MMH()+'px'; mm.height=Math.round(MMH()*2); $('mmT').style.left=(1003.5+dx)+'px';
+  T('t_hori',dx/4,0); centerHmod();
+  $('pj').style.width=(1029+dx)+'px'; $('pj').style.translate='0px '+dy+'px';
+  document.querySelectorAll('.zJ').forEach(e=>e.style.translate='0px '+dy+'px');
+  $('jdiv').style.width=(995+dx)+'px'; $('barT').style.width=(450+dx)+'px';
+  ['t_jt','t_st1','t_st2','t_st3','t_st4','t_prog'].forEach(i=>T(i,0,dy)); T('t_pct',dx,dy);
+  $('gJ').setAttribute('transform','translate(0,'+dy+')');
+  $('pr').style.translate=dx+'px 0px'; $('pr').style.height=(603+dy)+'px';
+  document.querySelectorAll('.zR').forEach(e=>e.style.translate=dx+'px 0px');
+  ['t_info','t_k1','t_v1','t_k2','t_v2','t_k3','t_v3','t_k4','t_ok','t_c1','t_c2'].forEach(i=>T(i,dx,0));
+  $('gR').setAttribute('transform','translate('+dx+',0)');
+  document.querySelectorAll('.zG').forEach(e=>e.style.translate=(dx/2)+'px '+dy+'px'); T('t_gen',dx/2,dy);
+  $('gG').setAttribute('transform','translate('+(dx/2)+','+dy+')');
+  $('swoosh').style.translate='0px '+dy+'px'; $('swR').setAttribute('transform','translate('+dx+',0)');
+  $('toast').style.left=(836+dx/2)+'px'; $('toast').style.top=(890+dy)+'px';
+  VIS=Math.max(8,Math.floor((267+dy)/RH)); NV=VIS+2; buildPool(); setBar(LAY.pct||0); drawMM(); draw();
+}
+/* ---------- stages disponibles selon la base ---------- */
+function setAvail(list){
+  avail=list;
+  [1,2,3].forEach(i=>{
+    const on=!list||list.includes('Stage'+i);
+    $('b_s'+i).classList.toggle('off',!on); $('t_s'+i).style.opacity=on?1:.4; $('ga'+i).style.opacity=on?1:.3;
+  });
+  if(list&&list.length&&!list.includes('Stage'+stage)) pick(parseInt(list[0].slice(5)));
+  if(list&&!list.length) [1,2,3].forEach(i=>$('chk'+i).classList.remove('on'));
+  else if(list) $('chk'+stage).classList.add('on');
+}
 function pick(n){
+  if(avail&&!avail.includes('Stage'+n)){toast('Stage '+n+' : non disponible dans la base pour ce calculateur.');return;}
   stage=n;[1,2,3].forEach(i=>$('chk'+i).classList.toggle('on',i===n));
   $('t_hmod').textContent='Fichier modifié (STAGE '+n+')'; centerHmod();
   $('t_st3').textContent='Application du Stage '+n+'...';
   if(mode==='real'&&(generated||V.mod)&&!busy){ generated=false; resetMod(); [2,3,4].forEach(i=>setStep(i,'pend')); setBar(V.n?15:0); setPill(V.n?'ready':'idle'); $('t_v3').textContent=V.crcOri||'—'; }
 }
-function centerHmod(){const e=$('t_hmod');const w=e.getBoundingClientRect().width/(parseFloat($('cv').style.zoom)||1);e.style.left=(1125.5-w/2)+'px';}
+function centerHmod(){const e=$('t_hmod');const w=e.getBoundingClientRect().width/(parseFloat($('cv').style.zoom)||1);e.style.left=(1125.5+3*LAY.dx/4-w/2)+'px';}
 function brandLogo(b){
   const box=$('blogoBox');
   if(!b){box.innerHTML='';return;}
-  if(b.toLowerCase()==='audi'){box.innerHTML='<svg width="80" height="34" viewBox="518 46 80 34" fill="none" stroke="#f2f4f4" stroke-width="2.5"><circle cx="535.6" cy="62.6" r="10.2"/><circle cx="550.3" cy="62.6" r="10.2"/><circle cx="564.9" cy="62.6" r="10.2"/><circle cx="579.6" cy="62.6" r="10.2"/></svg>';return;}
   box.innerHTML='<div style="height:26px;min-width:44px;padding:0 6px;border:2px solid #f2f4f4;border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:15px;font-weight:700;color:#f2f4f4">'+b.slice(0,3).toUpperCase()+'</div>';
 }
-async function logoFor(b){const box=$('blogoBox'); if(api&&b){try{const d=await api.get_logo(b); if(d){box.innerHTML='<img src="'+d+'" style="max-width:76px;max-height:30px;object-fit:contain">';return;}}catch(e){}} brandLogo(b);}
+async function logoFor(b){const box=$('blogoBox'); if(api&&b){try{const d=await api.get_logo(b); if(d&&!d.error){box.innerHTML='<img src="'+d+'" style="max-width:76px;max-height:32px;object-fit:contain">';return;}}catch(e){}} brandLogo(b);}
 function fillSelect(sel,items,ph){sel.innerHTML='<option value="">'+ph+'</option>'+items.map(x=>'<option>'+x+'</option>').join('');}
-$('selBrand').onchange=async e=>{const b=e.target.value; if(e.target.blur) e.target.blur();
-  $('t_brand').textContent=b||'Choisir une marque'; $('t_brand').style.color=b?'#fff':'#8b9894'; $('t_brand').style.transform=b?'':'translateX(-85px)'; logoFor(b);
-  if(api){let ec=[]; try{ec=b?await api.get_ecus(b):[];}catch(err){toast('Erreur : '+err);} if(ec&&ec.error){toast(ec.error);ec=[];}
-    fillSelect($('selEcu'),ec,'—'); $('t_ecu').textContent='Choisir un calculateur'; $('t_ecu').style.color='#8b9894';}};
-$('selEcu').onchange=e=>{const v=e.target.value; if(e.target.blur) e.target.blur(); $('t_ecu').textContent=v||'Choisir un calculateur'; $('t_ecu').style.color=v?'#fff':'#8b9894';};
+function showBrand(b){$('t_brand').textContent=b||'Choisir une marque'; $('t_brand').style.color=b?'#fff':'#8b9894'; $('t_brand').style.transform=b?'':'translateX(-85px)'; logoFor(b);}
+function showEcu(v){$('t_ecu').textContent=v||'Choisir un calculateur'; $('t_ecu').style.color=v?'#fff':'#8b9894';}
+async function indexBrand(b){
+  const a=A(); if(!a||!b) return;
+  let st=await a.index_brand(b); if(!st||st.error||st.done) return;
+  const wasBusy=busy; busy=true; setPill('load');
+  while(st&&!st.error&&!st.done){
+    $('t_pill').textContent='Analyse '+b+' : '+st.n+' / '+st.total;
+    await sleep(300); st=await a.index_brand(b);
+  }
+  busy=wasBusy; setPill(imported?'ready':'idle');
+  if(st&&st.error) toast(st.error);
+}
+$('selBrand').onchange=async e=>{
+  const b=e.target.value; if(e.target.blur) e.target.blur(); showBrand(b); showEcu('');
+  fillSelect($('selEcu'),[],'—');
+  if(!api||!b) return;
+  await indexBrand(b);
+  let ec=[]; try{ec=await api.get_ecus(b);}catch(err){toast('Erreur : '+err);} if(ec&&ec.error){toast(ec.error);ec=[];}
+  fillSelect($('selEcu'),ec,'—');
+  if(imported&&(!curMatch||curMatch.brand!==b)){ const m=await api.identify(); if(m&&m.brand===b) await applyMatch(m,false); else if(!curMatch) setAvail([]); }
+};
+$('selEcu').onchange=async e=>{
+  const v=e.target.value; if(e.target.blur) e.target.blur(); showEcu(v);
+  if(!api||!imported||!v) return;
+  const m=await api.match($('selBrand').value,v);
+  if(m&&m.stages&&m.stages.length) await applyMatch(m,false);
+  else { curMatch=null; setAvail([]); setStat('Non trouvé','warn');
+    toast(m&&m.status==='ambigu'?'Plusieurs calculateurs '+v+' possibles et aucun numéro dans le fichier : impossible de choisir automatiquement.':'Aucun calculateur '+v+' de la base ne correspond à ce fichier (taille / numéros).'); }
+};
+async function applyMatch(m,announce=true){
+  curMatch=(m&&m.brand)?m:null;
+  if(!m||m.error){ if(m&&m.error) toast(m.error); setAvail([]); return; }
+  if(m.brand){
+    if(![...$('selBrand').options].some(o=>o.value===m.brand)) $('selBrand').insertAdjacentHTML('beforeend','<option>'+m.brand+'</option>');
+    $('selBrand').value=m.brand; showBrand(m.brand);
+    let ec=[]; try{ec=await api.get_ecus(m.brand);}catch(err){}
+    fillSelect($('selEcu'),(ec&&!ec.error)?ec:[],'—'); $('selEcu').value=m.ecu; showEcu(m.ecu);
+  }
+  const st=m.stages||[];
+  setAvail(st);
+  const lst=st.map(s=>s.replace('Stage','Stage ')).join(', ');
+  if(m.status==='stock'){ setStat('OK','ok'); if(announce) toast('Reconnu : '+m.brand+' · '+m.ecu+' — identique à l’original de la base. Disponible : '+(lst||'aucun stage')+(m.alt?' ('+m.alt+' autre(s) version(s) du même original dans la base)':'')); }
+  else if(m.status==='stage'){ setStat('Déjà modifié','warn'); setAvail([]); toast('Ce fichier est déjà le '+m.file_stage.replace('Stage','Stage ')+' de la base ('+m.brand+' · '+m.ecu+') : modification bloquée.'); }
+  else if(m.status==='variante'){ setStat('Variante','neutral'); if(announce) toast('Reconnu par ses numéros : '+m.brand+' · '+m.ecu+' — fichier différent de l’original (VIN/immo…). Disponible : '+(lst||'aucun stage')); }
+  else { setStat('Non reconnu','warn'); setAvail([]); toast('Calculateur non reconnu automatiquement — choisissez la marque puis le modèle.'); }
+}
+async function identifyFlow(){
+  const a=A(); let m=await a.identify();
+  for(let k=0;k<3&&m&&m.index_needed;k++){ await indexBrand(m.index_needed); m=await a.identify(); }
+  if(m&&!m.brand&&!m.error&&$('selBrand').value){ await indexBrand($('selBrand').value); m=await a.identify(); }
+  await applyMatch(m,true);
+}
 function idleUI(){
-  $('t_brand').textContent='Choisir une marque';$('t_brand').style.color='#8b9894';$('t_brand').style.transform='translateX(-85px)';brandLogo('');
-  $('t_ecu').textContent='Choisir un calculateur';$('t_ecu').style.color='#8b9894';
-  ['v1','v2','v3'].forEach(k=>$('t_'+k).textContent='—'); setStat('—','neutral');
-  V.ori=null;V.n=0;V.len=0;resetMod(); [1,2,3,4].forEach(i=>setStep(i,'pend')); setBar(0); setPill('idle'); pick(1);
+  showBrand(''); showEcu(''); ['v1','v2','v3'].forEach(k=>$('t_'+k).textContent='—'); setStat('—','neutral');
+  V.ori=null;V.n=0;V.len=0;resetMod(); [1,2,3,4].forEach(i=>setStep(i,'pend')); setBar(0); setPill('idle'); setAvail(null); pick(1);
 }
 /* ---------- API (exe) ---------- */
 function A(){ if(api) return api; if(window.pywebview&&window.pywebview.api) api=window.pywebview.api; return api; }
 function win(c){const a=A(); if(!a) return; try{({min:()=>a.win_min(),max:()=>a.win_max(),close:()=>a.win_close()})[c]();}catch(e){}}
 async function chooseBase(){const a=A(); if(!a||busy) return; let st; try{st=await a.choose_base();}catch(e){toast('Erreur : '+e);return;}
-  if(st.error){toast(st.error);return;} brands=st.brands||[]; fillSelect($('selBrand'),brands,'—'); toast(st.base?('Base : '+st.base):'Aucun dossier choisi');}
+  if(st.error){toast(st.error);return;} brands=st.brands||[]; fillSelect($('selBrand'),brands,'—'); toast(st.base?('Base : '+st.base+' — '+brands.length+' marques'):'Aucun dossier choisi');}
 async function importFile(){
   const a=A(); if(!a){toast('Aperçu : lancez HEXANIVO.exe pour importer un fichier.');return;}
   if(busy){toast('Opération en cours…');return;}
   let r; try{ r=await a.import_file(); }catch(e){toast('Import impossible : '+e);return;}
   if(!r) return; if(r.error){toast(r.error);return;}
-  busy=true; imported=true; generated=false; resetMod();
+  busy=true; imported=true; generated=false; curMatch=null; resetMod();
   $('t_v1').textContent=midTrunc(r.name,26); $('t_v1').title=r.name;
   $('t_v2').textContent=fmtSize(r.size); $('t_v3').textContent=r.checksum; V.crcOri=r.checksum;
-  [1,2,3,4].forEach(i=>setStep(i,'pend')); setStep(1,'run'); setPill('load');
+  [1,2,3,4].forEach(i=>setStep(i,'pend')); setStep(1,'run'); setPill('load'); setStat('…','neutral');
   try{ V.ori=await loadBuf(a,'ori',r.chunks,r.size,2,15); }
   catch(e){ busy=false; imported=false; setStep(1,'pend'); setPill('idle'); setBar(0); toast('Lecture impossible : '+e.message); return; }
   V.len=r.size; V.n=Math.ceil(r.size/16); V.base=0; V.pos=0; drawMM(); draw();
-  setStep(1,'done'); setBar(15); setPill('ready');
-  if(r.brand){ $('selBrand').value=r.brand; await $('selBrand').onchange({target:{value:r.brand}}); }
-  if(r.ecu){ $('selEcu').value=r.ecu; $('selEcu').onchange({target:{value:r.ecu}}); }
-  if(r.origine==='stock') setStat('OK','ok'); else if(r.origine==='modifie') setStat('Déjà modifié','warn'); else setStat('Importé','neutral');
-  busy=false;
-  toast(r.brand?('Détecté : '+r.brand+' · '+(r.ecu||'')+(r.origine==='modifie'?' — fichier DÉJÀ MODIFIÉ':'')):'Fichier chargé — choisissez la marque et le calculateur');
+  setStep(1,'done'); setBar(15); setAvail([]);
+  busy=false; setPill('ready');
+  try{ await identifyFlow(); }catch(e){ toast('Identification impossible : '+e); }
+  setPill('ready');
 }
 async function generate(){
   const a=A(); if(!a){toast('Aperçu : lancez HEXANIVO.exe pour générer.');return;}
   if(busy) return;
   const b=$('selBrand').value,e=$('selEcu').value;
   if(!imported||!V.ori){toast('Importez d’abord un fichier ORI / BIN.');return;}
+  if(avail&&!avail.length){toast(curMatch&&curMatch.status==='stage'?'Fichier déjà modifié : génération bloquée.':'Aucun stage disponible pour ce fichier dans la base.');return;}
   if(!b||!e){toast('Choisissez la marque et le calculateur.');return;}
   busy=true; generated=false; resetMod(); setPill('run'); [1,2,3,4].forEach(i=>setStep(i,'pend'));
   setStep(1,'done'); setStep(2,'run'); setBar(25);
@@ -905,10 +1239,10 @@ async function generate(){
   computeMask(); V.dim=false; drawMM();
   await runScan();
   setStep(3,'done'); setStep(4,'run'); setBar(96); await sleep(260); setStep(4,'done'); setBar(100);
-  $('t_v3').textContent=r.modified_crc||r.modified_sha;
+  $('t_v3').textContent=r.modified_crc||'—';
   if(r.checksum&&r.checksum.ok) setStat('OK','ok'); else setStat('Checksum à vérifier','warn');
   generated=true; busy=false; setPill('done'); goZone(0);
-  toast(V.nchg+' octets modifiés dans '+V.zones.length+' zone(s) — molette pour parcourir, clic sur « Zone » ou flèches ← → pour passer d’une zone à l’autre.');
+  toast(V.nchg+' octets modifiés dans '+V.zones.length+' zone(s) — '+(r.checksum?r.checksum.txt:'')+'. Molette pour parcourir, clic sur « Zone » ou flèches ← → pour changer de zone.');
 }
 async function saveFile(){const a=A(); if(!a){toast('Aperçu : lancez HEXANIVO.exe pour sauvegarder.');return;}
   if(V.scan){stopScan(); await sleep(350);}
@@ -916,7 +1250,7 @@ async function saveFile(){const a=A(); if(!a){toast('Aperçu : lancez HEXANIVO.e
   let r; try{ r=await a.save(); }catch(e){toast('Sauvegarde impossible : '+e);return;}
   if(!r) return; if(r.error){toast(r.error);return;}
   toast((r.fallback?'Fenêtre d’enregistrement indisponible — fichier enregistré à côté de l’original : ':'Fichier enregistré : ')+r.path+(r.ok?'  ✓ vérifié':'  ⚠ vérification échouée'));}
-function cksInfo(){toast('Checksum vérifié à chaque génération : conservé si le fichier est d’origine, signalé sinon.');}
+function cksInfo(){toast('Checksum vérifié à chaque génération : conservé si le fichier est identique à l’original de la base, signalé sinon.');}
 function pillClick(){ if(V.zones.length&&!V.scan) goZone((V.zi+1)%V.zones.length); }
 async function realBoot(){
   api=window.pywebview.api; idleUI();
@@ -937,14 +1271,15 @@ const DEMO_ROWS=[
  ['14 1E 28 32 3C 46 50 5A 5A 50 46 3C 32 28 1E 14','14 1E 28 32 3C 46 50 64 64 50 46 3C 32 28 1E 14',[7,8]],
  ['00 00 00 1E 28 32 3C 46 50 50 46 3C 32 28 1E 00','00 00 00 1E 28 32 3C 46 50 50 46 3C 32 28 1E 00',[]]];
 function demoBoot(){
-  fillSelect($('selBrand'),['Audi'],'—'); $('selBrand').value='Audi'; brandLogo('Audi');
-  fillSelect($('selEcu'),['Bosch MED17.1.62'],'—'); $('selEcu').value='Bosch MED17.1.62';
+  fillSelect($('selBrand'),['Audi'],'—'); $('selBrand').value='Audi'; showBrand('Audi');
+  fillSelect($('selEcu'),['Bosch MED17.1.62'],'—'); $('selEcu').value='Bosch MED17.1.62'; showEcu('Bosch MED17.1.62');
   const n=DEMO_ROWS.length; V.ori=new Uint8Array(n*16); V.mod=new Uint8Array(n*16); V.mask=new Uint8Array(n*16);
   DEMO_ROWS.forEach((r,i)=>{ const o=r[0].split(' '),m=r[1].split(' ');
     for(let j=0;j<16;j++){V.ori[i*16+j]=parseInt(o[j],16);V.mod[i*16+j]=parseInt(m[j],16);} r[2].forEach(j=>V.mask[i*16+j]=1); });
   V.base=0x3A0; V.len=n*16; V.n=n; V.pos=0; V.sel=3; V.dim=false; V.reveal=Infinity; drawMM(); draw();
   setStep(1,'done');setStep(2,'done');setStep(3,'run');setStep(4,'pend'); setBar(72); setPill('run'); setStat('OK','ok'); pick(1);
 }
+LAY.ready=true; applyLayout();
 function startReal(){ if(mode==='real') return; mode='real'; realBoot(); }
 function startDemo(){ if(mode) return; mode='demo'; demoBoot(); }
 document.fonts.ready.then(()=>centerHmod());
@@ -961,10 +1296,17 @@ if __name__ == "__main__":
     api = Api()
     kw = dict(html=HTML, js_api=api, width=1360, height=860, min_size=(1100, 640), background_color="#0B0F10")
     try:
-        webview.create_window("HEXANIVO", frameless=True, easy_drag=False, maximized=True, **kw)
+        win = webview.create_window("HEXANIVO", frameless=True, easy_drag=False, **kw)
     except TypeError:
-        try:
-            webview.create_window("HEXANIVO", frameless=True, easy_drag=False, **kw)
-        except TypeError:
-            webview.create_window("HEXANIVO", **kw)
+        win = webview.create_window("HEXANIVO", **kw)
+
+    def _plein_ecran():
+        for d in (0.05, 0.7):
+            time.sleep(d)
+            api.fill_screen()
+
+    try:
+        win.events.shown += lambda: threading.Thread(target=_plein_ecran, daemon=True).start()
+    except Exception:
+        pass
     webview.start()
