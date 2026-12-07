@@ -395,5 +395,7 @@ function startDemo(){ if(mode) return; mode='demo'; demoBoot(); }
 document.fonts.ready.then(()=>centerHmod());
 window.addEventListener('pywebviewready', startReal);
 if(window.pywebview&&window.pywebview.api) startReal();
-setTimeout(()=>{ if(!mode){ if(window.pywebview&&window.pywebview.api) startReal(); else startDemo(); } }, 400);
+setTimeout(()=>{ if(!mode){ if(window.pywebview&&window.pywebview.api) startReal(); else if(!window.pywebview) startDemo(); } }, 400);
+// dans l'exe, jamais de données d'exemple : on attend le moteur
+setTimeout(()=>{ if(!mode && window.pywebview){ if(window.pywebview.api) startReal(); else idleUI(); } }, 1500);
 </script></body></html>
